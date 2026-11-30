@@ -41,8 +41,6 @@ class CaptureTest(unittest.TestCase):
             cmd=[PARSER,'-i',prefix,'--strict','--format','csv']
             result=subprocess.run(cmd,capture_output=True,text=True,check=True)
             self.assertIn('123,1,0,4,7,complete,3,1,4096,8,5,123,0,0',result.stdout)
-            filtered = subprocess.run(cmd+['--fdp'],capture_output=True,text=True,check=True)
-            self.assertEqual(filtered.stdout, result.stdout)
             setup_file = Path(path+'0')
             original = setup_file.read_bytes()
             ordinary_write = bytearray(original)
@@ -51,8 +49,6 @@ class CaptureTest(unittest.TestCase):
             setup_file.write_bytes(ordinary_write)
             all_writes = subprocess.run(cmd,capture_output=True,text=True,check=True)
             self.assertIn('4096,8,,123', all_writes.stdout)
-            only_fdp = subprocess.run([PARSER,'-i',prefix,'--fdp'],capture_output=True,text=True,check=True)
-            self.assertEqual(len(only_fdp.stdout.splitlines()), 1)
             setup_file.write_bytes(original)
             instance = Path(tmp)/'instance'
             for cpu in range(2):

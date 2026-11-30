@@ -180,11 +180,6 @@ def main():
     p.add_argument("-s", "--summary", action="store_true")
     p.add_argument("--verify", action="store_true")
     p.add_argument("--strict", action="store_true")
-    p.add_argument(
-        "--fdp",
-        action="store_true",
-        help="show only placement-directed writes and their matched completions (PLID is decoded by default)",
-    )
     p.add_argument("--qid", type=int)
     p.add_argument("--format", choices=["text", "csv"], default="text")
     a = p.parse_args()
@@ -221,7 +216,7 @@ def main():
             else:
                 start, cmd = pair
                 latency = ts - start
-        if cmd.nsid not in ("", meta["nsid"]) or (a.fdp and cmd.plid == ""):
+        if cmd.nsid not in ("", meta["nsid"]):
             continue
         counts[action] += 1
         if show:
