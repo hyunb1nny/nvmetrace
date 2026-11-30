@@ -113,7 +113,7 @@ def main():
     p.add_argument('--qid',type=int)
     p.add_argument('--format',choices=['text','csv'],default='text')
     a=p.parse_args()
-    prefix=a.i+'.nvmcmdtrace.'
+    prefix=a.i+'.nvmetrace.'
     source = None
     if a.i == '-':
         import signal
@@ -123,8 +123,10 @@ def main():
         if kind != b'H': raise ValueError('missing stream header')
         m=json.loads(data)
     else:
-        if not os.path.exists(prefix+'meta') and os.path.exists(a.i+'.nvtrace.meta'):
-            prefix=a.i+'.nvtrace.'
+        for suffix in ('.nvmetrace.', '.nvmcmdtrace.', '.nvtrace.'):
+            if os.path.exists(a.i+suffix+'meta'):
+                prefix=a.i+suffix
+                break
         with open(prefix+'meta') as f: m=json.load(f)
     if m['version']!=1 or m['endian']!='little': raise ValueError('unsupported capture ABI')
     formats={int(re.search(r'^ID:\s*(\d+)',fmt,re.M)[1]):(act,layout(fmt)) for act,fmt in m['formats'].items()}

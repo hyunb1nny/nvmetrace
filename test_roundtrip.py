@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-PARSER = Path(__file__).with_name('nvmcmdparse').resolve()
+PARSER = Path(__file__).with_name('nvmeparse').resolve()
 
 def fmt(fields):
     return ''.join(f'field: {typ} {name}; offset:{offset}; size:{size}; signed:0;\n'
@@ -19,7 +19,7 @@ class CaptureTest(unittest.TestCase):
     def test_cross_cpu_fdp_and_loss(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = tmp+'/run'
-            path = prefix+'.nvmcmdtrace.'
+            path = prefix+'.nvmetrace.'
             common = [('u16','common_type',0,2),('int','ctrl_id',4,4),
                       ('int','qid',8,4),('u16','cid',12,2)]
             setup = fmt(common+[('u8','opcode',14,1),('u32','nsid',16,4),('u8','cdw10[24]',20,24)])
@@ -59,6 +59,13 @@ class CaptureTest(unittest.TestCase):
             self.assertEqual(piped.stdout.decode(),result.stdout)
             truncated=subprocess.run(pipe_cmd,input=stream.getvalue()[:-1],capture_output=True)
             self.assertNotEqual(truncated.returncode,0)
+            for legacy in ('nvmcmdtrace','nvtrace'):
+                for part in ('meta','0','1'):
+                    Path(tmp+'/old.'+legacy+'.'+part).write_bytes(Path(path+part).read_bytes())
+                old=subprocess.run([PARSER,'-i',tmp+'/old','--strict','--format','csv'],capture_output=True,check=True)
+                self.assertEqual(old.stdout.decode(),result.stdout)
+                for part in ('meta','0','1'):
+                    Path(tmp+'/old.'+legacy+'.'+part).unlink()
             meta['loss']=1
             manifest.write_text(json.dumps(meta))
             self.assertEqual(subprocess.run(cmd,capture_output=True).returncode,2)

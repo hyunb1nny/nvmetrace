@@ -29,14 +29,14 @@ def main():
     events = {'setup':'nvme_setup_cmd','complete':'nvme_complete_rq'}
     root = Path('/sys/kernel/tracing')
     meta = dict(version=1, nsid=nsid, controller=ctrl.name, formats={}, cpus={}, endian=sys.byteorder)
-    if a.snapshot and a.o != '-' and not os.access(Path(__file__).with_name('nvmcmddrain'),os.X_OK):
+    if a.snapshot and a.o != '-' and not os.access(Path(__file__).with_name('nvmedrain'),os.X_OK):
         p.error('build the snapshot helper with make')
-    prefix = a.o+'.nvmcmdtrace.'
+    prefix = a.o+'.nvmetrace.'
     stopped = threading.Event()
     def stop(*args):
         stopped.set()
     for sig in (signal.SIGINT,signal.SIGTERM): signal.signal(sig,stop)
-    instance = Path(tempfile.mkdtemp(prefix='nvmcmdtrace-',dir=root/'instances'))
+    instance = Path(tempfile.mkdtemp(prefix='nvmetrace-',dir=root/'instances'))
     try:
         def put(path,value): (instance/path).write_text(str(value))
         put('tracing_on',0)

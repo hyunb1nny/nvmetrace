@@ -1,4 +1,4 @@
 CFLAGS ?= -O2 -Wall -Wextra -Werror
-all: nvmcmddrain
-nvmcmddrain: drain.c
+all: nvmedrain
+nvmedrain: drain.c
 	$(CC) $(CFLAGS) -o $@ $<

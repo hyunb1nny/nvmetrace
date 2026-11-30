@@ -1,3 +1,5 @@
-nvmcmddrain
+nvmedrain
 __pycache__/
+*.nvmetrace.*
 *.nvmcmdtrace.*
+*.nvtrace.*

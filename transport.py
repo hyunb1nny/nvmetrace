@@ -110,7 +110,7 @@ def capture(instance, meta, prefix, pipe, stopped, seconds, snapshot):
             cpu = int(ident)
             if deferred_files:
                 dest = prefix+ident
-                subprocess.run([Path(__file__).with_name('nvmcmddrain'),instance/f'per_cpu/cpu{cpu}/trace_pipe_raw',dest,str(meta['page'])],check=True)
+                subprocess.run([Path(__file__).with_name('nvmedrain'),instance/f'per_cpu/cpu{cpu}/trace_pipe_raw',dest,str(meta['page'])],check=True)
                 info['bytes'] = os.stat(dest).st_size
             else:
                 while drain(cpu):
