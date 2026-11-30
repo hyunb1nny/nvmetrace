@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+import argparse, fcntl, json, os, re, signal, subprocess, sys, tempfile, threading
+from pathlib import Path
+
+def main():
+    p = argparse.ArgumentParser(description='Capture NVMe raw tracefs pages in memory, then drain')
+    p.add_argument('-d', required=True, help='PCI NVMe generic namespace, e.g. /dev/ng0n1')
+    p.add_argument('-w', type=int, default=10)
+    p.add_argument('-b', type=int, default=4, help='sub-buffer KiB')
+    p.add_argument('-n', type=int, default=256, help='sub-buffers per CPU')
+    p.add_argument('-o', default='trace')
+    p.add_argument('-a', action='append', choices=['setup','complete'])
+    p.add_argument('--backend', choices=['tracefs'], default='tracefs')
+    p.add_argument('--snapshot', action='store_true', help='memory capture (default)')
+    p.add_argument('--check', action='store_true')
+    p.add_argument('--strict', action='store_true')
+    a = p.parse_args()
+    if min(a.b,a.n,a.w) < 1 or a.o == '-': p.error('positive sizes, duration and file prefix required')
+    dev = Path(a.d).resolve(strict=True)
+    st = dev.stat()
+    node = Path(f'/sys/dev/char/{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}').resolve(strict=True)
+    ctrl = next((x for x in node.parents if re.fullmatch(r'nvme\d+',x.name)),None)
+    if not ctrl or (ctrl/'transport').read_text().strip() != 'pcie': p.error('PCIe NVMe namespace required')
+    if not re.fullmatch(r'ng\d+n\d+',node.name): p.error('generic namespace required')
+    with dev.open('rb',buffering=0) as handle:
+        nsid = fcntl.ioctl(handle,0x4e40)  # NVME_IOCTL_ID
+    events = {'setup':'nvme_setup_cmd','complete':'nvme_complete_rq'}
+    root = Path('/sys/kernel/tracing')
+    meta = dict(version=1, nsid=nsid, controller=ctrl.name, formats={}, cpus={}, endian=sys.byteorder)
+    helper = Path(__file__).resolve().with_name('nvmcmddrain')
+    if not os.access(helper,os.X_OK): p.error('build nvmcmddrain with make first')
+    prefix = a.o+'.nvmcmdtrace.'
+    stopped = threading.Event()
+    def stop(*args):
+        stopped.set()
+    for sig in (signal.SIGINT,signal.SIGTERM): signal.signal(sig,stop)
+    instance = Path(tempfile.mkdtemp(prefix='nvmcmdtrace-',dir=root/'instances'))
+    try:
+        def put(path,value): (instance/path).write_text(str(value))
+        put('tracing_on',0)
+        put('trace_clock','mono')
+        sub = instance/'buffer_subbuf_size_kb'
+        if sub.exists(): put(sub.name,a.b)
+        size = int(sub.read_text())*1024 if sub.exists() else os.sysconf('SC_PAGE_SIZE')
+        if size != a.b*1024: p.error('unsupported sub-buffer size')
+        put('buffer_size_kb',a.b*a.n)
+        meta.update(page=size,header=(root/'events/header_page').read_text())
+        for action in dict.fromkeys(a.a or events):
+            path = Path('events/nvme')/events[action]
+            meta['formats'][action]=(instance/path/'format').read_text()
+            put(path/'filter',f'ctrl_id == {ctrl.name[4:]} && qid > 0')
+            put(path/'enable',1)
+        if a.check:
+            print(f'{ctrl.name} nsid={nsid} page={size} compatible')
+            return
+        with open(prefix+'meta','x') as f:
+            put('tracing_on',1)
+            try:
+                stopped.wait(a.w)
+            finally: put('tracing_on',0)
+            lost = 0
+            for cpu in sorted((instance/'per_cpu').glob('cpu[0-9]*')):
+                idx = cpu.name[3:]
+                stats = (cpu/'stats').read_text()
+                counts = dict(re.findall(r'^\s*([\w ]+?):\s*(\d+)',stats,re.M))
+                lost += sum(int(counts[k]) for k in ('overrun','commit overrun','dropped events'))
+                dest = prefix+idx
+                subprocess.run([helper,cpu/'trace_pipe_raw',dest,str(size)],check=True)
+                meta['cpus'][idx] = dict(bytes=os.stat(dest).st_size,stats=stats)
+            meta['loss']=lost
+            json.dump(meta,f)
+        print(f'{prefix}meta loss={lost}',file=sys.stderr)
+        if a.strict and lost: sys.exit(2)
+    finally: instance.rmdir()
+
+if __name__=='__main__':
+    try: main()
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError) as e: sys.exit(str(e))
