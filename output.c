@@ -1,13 +1,26 @@
 #include <ctype.h>
+#include <time.h>
 #include <inttypes.h>
 #include "output.h"
 
-static const char *const names[] = {"time_ns", "cpu",	 "ctrl", "qid",
-				    "cid",     "action", "nsid", "opcode",
-				    "slba",    "nlb",	 "plid", "setup_complete_ns",
-				    "status",  "retries"};
+static const char *const names[] = {
+	"time_ns", "cpu",     "ctrl", "qid",	   "cid",   "action",
+	"nsid",	   "opcode",  "slba", "nlb",	   "plid",  "setup_complete_ns",
+	"status",  "retries", "pid",  "setup_pid", "bytes", "sector",
+	"sectors", "major",   "minor"};
 
-enum { LITERAL = NR_FIELDS, ACTION_CODE, SECONDS, NANOSECONDS, MICROSECONDS };
+enum {
+	LITERAL = NR_FIELDS,
+	ACTION_CODE,
+	SECONDS,
+	NANOSECONDS,
+	MICROSECONDS,
+	DIRECTION,
+	COMM,
+	PDU,
+	DEVICE,
+	WALL_TIME
+};
 struct token {
 	int field, width;
 	bool zero;
@@ -74,6 +87,39 @@ struct output_format *compile_format(const char *spec)
 		case 'c':
 			t->field = CPU;
 			break;
+		case 'p':
+			t->field = EVENT_PID;
+			break;
+		case 'd':
+			t->field = DIRECTION;
+			break;
+		case 'S':
+			t->field = SECTOR;
+			break;
+		case 'n':
+			t->field = SECTORS;
+			break;
+		case 'N':
+			t->field = BYTE_COUNT;
+			break;
+		case 'z':
+			t->field = WALL_TIME;
+			break;
+		case 'C':
+			t->field = COMM;
+			break;
+		case 'P':
+			t->field = PDU;
+			break;
+		case 'M':
+			t->field = DEV_MAJOR;
+			break;
+		case 'm':
+			t->field = DEV_MINOR;
+			break;
+		case 'D':
+			t->field = DEVICE;
+			break;
 		case 'e':
 			t->field = STATUS;
 			break;
@@ -101,6 +147,15 @@ struct output_format *compile_format(const char *spec)
 	return fmt;
 }
 
+bool format_needs_pdu(const struct output_format *fmt)
+{
+	if (fmt)
+		for (size_t i = 0; i < fmt->count; i++)
+			if (fmt->tokens[i].field == PDU)
+				return true;
+	return false;
+}
+
 void free_format(struct output_format *fmt)
 {
 	free(fmt);
@@ -117,11 +172,59 @@ void print_format(FILE *out, const struct output_format *fmt,
 			fwrite(t->text, 1, t->len, out);
 			continue;
 		}
+		if (field == WALL_TIME) {
+			char text[32] = "";
+			if (r->wall_ns) {
+				time_t seconds = r->wall_ns / 1000000000;
+				struct tm local;
+				if (localtime_r(&seconds, &local))
+					snprintf(text, sizeof(text),
+						 "%02d:%02d:%02d.%06u", local.tm_hour,
+						 local.tm_min, local.tm_sec,
+						 (unsigned)(r->wall_ns % 1000000000) /
+							 1000);
+			}
+			fprintf(out, "%*s", t->width, text);
+			continue;
+		}
+		if (field == DEVICE) {
+			if (r->present[DEV_MAJOR])
+				fprintf(out, "%3" PRIu64 ",%-3" PRIu64,
+					r->value[DEV_MAJOR], r->value[DEV_MINOR]);
+			continue;
+		}
+		if (field == COMM) {
+			fprintf(out, "%*s", t->width, r->comm ? r->comm : "");
+			continue;
+		}
+		if (field == PDU) {
+			for (size_t j = 0; j < r->pdu_len; j++)
+				fprintf(out, "%s%02x", j ? " " : "", r->pdu[j]);
+			continue;
+		}
 		if (field == EVENT_ACTION || field == ACTION_CODE) {
 			const char *act = field == EVENT_ACTION
 						  ? (r->setup ? "setup" : "complete")
 						  : (r->setup ? "S" : "C");
 			fprintf(out, "%*s", t->width, act);
+			continue;
+		}
+		if (field == DIRECTION) {
+			const char *direction = "";
+			if (r->present[OPCODE]) {
+				switch (r->value[OPCODE]) {
+				case 0:
+					direction = "F";
+					break;
+				case 1:
+					direction = "W";
+					break;
+				case 2:
+					direction = "R";
+					break;
+				}
+			}
+			fprintf(out, "%*s", t->width, direction);
 			continue;
 		}
 		if (field == MICROSECONDS)
@@ -146,7 +249,7 @@ void print_format(FILE *out, const struct output_format *fmt,
 
 void print_table(FILE *out, char sep, const struct output_row *row)
 {
-	for (int i = 0; i < NR_FIELDS; i++) {
+	for (int i = 0; i <= RETRIES; i++) {
 		if (i)
 			fputc(sep, out);
 		if (!row)

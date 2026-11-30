@@ -21,6 +21,9 @@
 
 void *xalloc(size_t count, size_t size);
 void pathf(char *dst, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#define TOOL_VERSION "1.1"
+enum { ACT_SETUP = 1, ACT_COMPLETE = 2, ACT_ALL = 3 };
+int action_mask(const char *arg, bool numeric);
 int number(const char *s, int minimum);
 void write_all(int fd, const void *data, size_t size);
 void read_exact(FILE *fp, void *data, size_t size);

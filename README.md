@@ -1,6 +1,6 @@
 # nvmetrace
 
-Linux PCIe NVMe 단일 컨트롤러의 generic namespace를 대상으로 한 연속 수집기와 독립 분석기. 두 실행 파일은 C로 작성했다. 빌드에는 Linux 헤더, C 컴파일러와 json-c 개발 패키지(Debian/Ubuntu의 `libjson-c-dev`)가 필요하다. 수집에는 마운트된 tracefs와 NVMe tracepoint가 필요하다. 분석기는 little-endian Linux capture를 읽는다. 빌드한 디렉터리에서 실행한다.
+Linux PCIe NVMe 컨트롤러의 generic namespace를 대상으로 한 연속 수집기와 독립 분석기. 두 실행 파일은 C로 작성했다. 빌드에는 Linux 헤더, C 컴파일러와 json-c 개발 패키지(Debian/Ubuntu의 `libjson-c-dev`)가 필요하다. 수집에는 마운트된 tracefs와 NVMe tracepoint가 필요하다. 분석기는 little-endian Linux capture를 읽는다. 빌드한 디렉터리에서 실행한다.
 
 ## 빌드 및 호환성 확인
 
@@ -47,3 +47,36 @@ setup_complete_ns는 호스트 드라이버에서 관측한 구간이다. PLID�
 ### 병합 파일 형식
 
 8바이트 magic `NVMDMP1\n` 뒤로 프레임이 이어진다. 각 프레임은 종류 1바이트, CPU 번호와 payload 길이 각 4바이트(little-endian), payload 순서다. H는 캡처 레이아웃 JSON, R은 절대 trace-clock ns(u64)와 원본 이벤트 바이트, E는 레코드 수와 커널 유실 수(u64 두 개)를 담는다. 재생 시 E를 확인하여 잘린 파일을 검출한다.
+
+## blktrace / blkparse 기능 대응
+
+| 작업 | NVMe 명령 예시 | 동작 범위 |
+|---|---|---|
+| 다중 장치 수집 | `nvmetrace -d /dev/ng0n1 -d /dev/ng1n1 -o run` | 한 tracefs 인스턴스와 공통 시계로 기록한다. 장치 목록 파일은 `-I FILE`, tracefs 또는 debugfs 위치는 `-r DIR`로 지정한다. |
+| 다중 입력 병합 | `nvmeparse -i run0 -i run1 -d combined.bin -O` | 서로 다른 컨트롤러의 raw prefix에 대해 부팅 ID, mono 시계, 페이지 크기와 이벤트 레이아웃을 대조한 뒤 시간순으로 병합한다. 독립 실행의 PID·CID와 시각을 잘못 합치는 것을 방지한다. 단일 입력에서는 기존 prefix, 병합 파일, stdin을 지원한다. |
+| 시간·이벤트 선택 | `nvmeparse run -w 1.25:3 -a complete -a write -t` | 첫 이벤트 기준 [1.25초, 3초)의 쓰기 완료를 표시하고 선택한 매칭의 평균·최대 지연을 ns로 출력한다. 시간창 앞의 setup도 매칭에 사용한다. `-w END`는 0초부터다. |
+| 액션 마스크 | `nvmetrace -d /dev/ng0n1 -A 3` | 두 CLI에서 NVMe 비트 1은 setup, 2는 complete다. 이름은 `-a`로 반복 지정한다. read/write/flush/discard는 분석기에서 매칭된 opcode로 선택한다. discard는 Dataset Management의 Deallocate 비트를 확인한다. |
+| 태스크 통계 | `nvmeparse run -s`, `nvmeparse run -S w` | setup 당시 실행 중인 TID로 읽기·쓰기·완료를 집계한다. completion의 IRQ/worker TID는 별도다. q/r/w/c는 건수, Q/R/W/C는 바이트, N은 캐시된 이름 정렬이다. `--summary`와 `--verify`는 전체 진단만 출력한다. |
+| 이름과 포맷 | `nvmetrace --task-names -d /dev/ng0n1`, `nvmeparse run --hash-by-name -s` | 명시한 경우 시작 시 커널 saved_cmdlines 캐시를 포함한다. 이름은 시점에 따라 누락되거나 오래될 수 있다. 같은 이름을 묶고 이름이 없는 키는 TID로 유지한다. `%p`는 이벤트 TID, `%{setup_pid}`는 매칭된 setup TID다. |
+| 장치·용량 | `nvmeparse run -f '%D %d %S %n %N\n'` | sysfs에서 확인한 블록 장치 번호와 namespace별 논리 블록 크기를 사용한다. S/n은 512바이트 섹터 단위다. 구형 캡처에서 모든 대상의 논리 블록 크기를 아는 경우 `--lba-size 4096`처럼 지정한다. |
+| 실행 진단 | `nvmeparse -v --verify --strict -i run` | CID 충돌·미매칭의 ctrl/QID/CID를 stderr에 출력한다. 두 도구의 `-V`는 프로그램 버전이다. |
+| 포맷 버전 | `nvmetrace --trace-version 2 -d /dev/ng0n1` | NVMe 메타데이터 v1은 단일 namespace, v2는 대상 목록을 담는다. 기본은 장치 수에 맞춰 선택한다. 분석기의 옵션은 예상 버전을 검증한다. |
+
+시간·action 필터와 태스크 통계는 분석 출력에 적용한다. 무결성 검증과 바이너리 덤프는 전체 구간을 유지하므로 좁은 시간창에서도 유실을 확인할 수 있다. `-b COUNT`는 라이브 분석에서 시간순 출력이 가능한 행을 COUNT개마다 flush한다. `%z` 시각은 수집 시작 시 realtime/mono 차이를 바탕으로 한 근사값이며, 지연 계산에는 mono 시계를 사용한다.
+
+### 네트워크 수집
+
+    # 수신 호스트. -H에는 실제 로컬 수신 주소를 지정한다.
+    ./nvmetrace -l -H 192.0.2.10 -p 8462 -o run.stream
+    # 송신 호스트
+    sudo ./nvmetrace -d /dev/ng0n1 -H 192.0.2.10 -p 8462 -w 10
+    # 수신 호스트
+    ./nvmeparse -i run.stream --verify --strict
+
+수신기는 기본으로 loopback에 바인딩하고 연결 하나를 파일 또는 stdout으로 전달한다. 파일명과 경로는 수신 측에서 결정한다. TCP는 파이프와 같은 NVMe 프레임을 사용하며 인증·암호화는 제공하지 않는다. 수신 데이터의 완전성과 loss는 분석기의 trailer 검사에서 확인한다. 수신기는 splice를 사용하며 `-s`로 read/write를 선택한다. 송신기는 raw 페이지를 read/write로 전달한다.
+
+### 계층과 프로토콜 차이
+
+블록 계층의 queue/insert/issue, merge/split/remap, plug/unplug, cgroup, block PDU 및 커널 시퀀스 번호에는 NVMe setup/complete만으로 재구성할 수 없는 정보가 있다. `-t`는 호스트 드라이버 setup→complete 구간을 측정한다. `%P`는 setup의 원본 CDW10~15 바이트, `%d`는 opcode 기반 R/W/F를 표시한다. 레코드·액션 비트·TCP 프로토콜은 NVMe 전용이다. `-M`은 block notification 레코드가 없는 이 형식에서 출력에 영향을 주지 않는다. 캡처 종료는 Ctrl-C 또는 수집기 PID에 SIGTERM을 보내면 된다. 커널 blktrace 세션을 제거하는 `-k` 동작은 제공하지 않는다.
+
+비교 기준은 [blktrace.c](https://git.kernel.org/pub/scm/linux/kernel/git/axboe/blktrace.git/tree/blktrace.c), [blkparse.c](https://git.kernel.org/pub/scm/linux/kernel/git/axboe/blktrace.git/tree/blkparse.c), [blkparse_fmt.c](https://git.kernel.org/pub/scm/linux/kernel/git/axboe/blktrace.git/tree/blkparse_fmt.c)이다.

@@ -5,10 +5,13 @@ LDLIBS += -ljson-c
 
 all: nvmetrace nvmeparse
 
-nvmetrace: nvmetrace.o capture.o common.o
-nvmeparse: nvmeparse.o output.o common.o
+nvmetrace: nvmetrace.o capture.o net.o common.o
+nvmetrace.o net.o: net.h
+net.o: common.h
+nvmeparse: nvmeparse.o output.o stats.o common.o
 nvmeparse.o output.o: output.h
-output.o: common.h
+output.o stats.o: common.h
+stats.o nvmeparse.o: stats.h
 tests/capture_fixture: tests/capture_fixture.o capture.o common.o
 nvmetrace.o tests/capture_fixture.o capture.o: capture.h
 nvmetrace.o nvmeparse.o common.o capture.o tests/capture_fixture.o: common.h

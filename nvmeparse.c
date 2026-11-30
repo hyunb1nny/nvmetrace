@@ -3,6 +3,7 @@
 #include <search.h>
 #include <sys/stat.h>
 #include "output.h"
+#include "stats.h"
 
 #define DUMP_MAGIC "NVMDMP1\n"
 
@@ -12,19 +13,22 @@ struct field {
 
 struct layout {
 	int id;
-	struct field ctrl, qid, cid, nsid, opcode, dwords, status, retries;
+	struct field pid, ctrl, qid, cid, nsid, opcode, dwords, status, retries;
 };
 
 struct command {
 	unsigned int nsid, opcode, blocks;
 	uint64_t slba;
 	int plid;
+	bool deallocate;
 };
 
 struct event {
+	unsigned char dwords[24];
 	unsigned char *raw;
 	size_t raw_len;
 	uint64_t ts, order;
+	int pid;
 	unsigned int cpu, ctrl, qid, cid, status, retries;
 	bool setup;
 	struct command cmd;
@@ -39,6 +43,7 @@ struct cpu {
 };
 
 struct request {
+	int pid;
 	unsigned int ctrl, qid, cid;
 	uint64_t ts;
 	struct command cmd;
@@ -55,6 +60,84 @@ static uint64_t serial, first_ts, last_ts, outstanding, collisions, unmatched;
 static uint64_t setups, completions, loss;
 static void *requests;
 static unsigned int namespace_id;
+static struct target {
+	unsigned int ctrl, nsid, lba_bytes;
+	int maj, min;
+} *targets;
+static size_t nr_targets;
+static uint64_t window_start, window_end = UINT64_MAX, selected[2], tracked,
+			      max_latency;
+static long double total_latency;
+static int actions, lba_bytes, verbose;
+static bool op_filter[256], filter_ops, geometry_known;
+static uint64_t wall_offset;
+static bool track, tasks, group_names, need_pdu;
+static json_object *task_names;
+
+static const char *task_name(int pid)
+{
+	if (!task_names || pid < 0)
+		return NULL;
+	char key[32];
+	snprintf(key, sizeof(key), "%d", pid);
+	json_object *value = json_object_object_get(task_names, key);
+	return value && json_object_is_type(value, json_type_string)
+		       ? json_object_get_string(value)
+		       : NULL;
+}
+static unsigned int expected_version;
+static char task_sort = 'P';
+static unsigned int batch;
+
+static uint64_t seconds_ns(const char *s, const char **end)
+{
+	uint64_t ns = 0;
+	bool digits = false;
+	while (isdigit((unsigned char)*s)) {
+		if (ns > (UINT64_MAX / 1000000000 - (*s - '0')) / 10)
+			errx(1, "stopwatch time overflow");
+		ns = ns * 10 + (*s++ - '0');
+		digits = true;
+	}
+	ns *= 1000000000;
+	if (*s == '.') {
+		s++;
+		uint64_t scale = 100000000;
+		while (isdigit((unsigned char)*s)) {
+			uint64_t add = (*s++ - '0') * scale;
+			if (ns > UINT64_MAX - add)
+				errx(1, "stopwatch time overflow");
+			ns += add;
+			scale /= 10;
+			digits = true;
+		}
+	}
+	if (!digits)
+		errx(1, "invalid stopwatch time");
+	*end = s;
+	return ns;
+}
+
+static void set_window(const char *arg)
+{
+	uint64_t value = seconds_ns(arg, &arg);
+	window_start = 0;
+	if (*arg == ':') {
+		window_start = value;
+		value = seconds_ns(arg + 1, &arg);
+	}
+	if (*arg || value <= window_start)
+		errx(1, "expected END or START:END seconds");
+	window_end = value;
+}
+
+static struct target *target_for(unsigned int ctrl, unsigned int nsid)
+{
+	for (size_t i = 0; i < nr_targets; i++)
+		if (targets[i].ctrl == ctrl && targets[i].nsid == nsid)
+			return &targets[i];
+	return NULL;
+}
 static int qid_filter = -1;
 static bool summary, strict, have_first;
 static char sep = '\t';
@@ -152,6 +235,8 @@ static void init_layout(json_object *formats, const char *key, struct layout *l)
 	const char *id = fmt ? strstr(fmt, "ID:") : NULL;
 	if (!id || sscanf(id, "ID: %d", &l->id) != 1 || l->id < 0 || l->id > UINT16_MAX)
 		errx(1, "invalid event ID");
+	if (strstr(fmt, " common_pid;"))
+		l->pid = find_field(fmt, "common_pid");
 	l->ctrl = find_field(fmt, "ctrl_id");
 	l->qid = find_field(fmt, "qid");
 	l->cid = find_field(fmt, "cid");
@@ -169,7 +254,10 @@ static void init_layout(json_object *formats, const char *key, struct layout *l)
 
 static void init_metadata(json_object *meta)
 {
-	if (integer(meta, "version") != 1 || strcmp(string(meta, "endian"), "little"))
+	uint64_t version = integer(meta, "version");
+	if (expected_version && version != expected_version)
+		errx(1, "unexpected NVMe metadata version");
+	if ((version != 1 && version != 2) || strcmp(string(meta, "endian"), "little"))
 		errx(1, "unsupported capture ABI");
 	if (dump) {
 		const char *header =
@@ -182,6 +270,44 @@ static void init_metadata(json_object *meta)
 	if (!page_size || page_size > MAX_FRAME)
 		errx(1, "invalid page size");
 	namespace_id = integer(meta, "nsid");
+	task_names = json_object_get(json_object_object_get(meta, "task_names"));
+	if (version == 2 || json_object_object_get(meta, "targets")) {
+		json_object *list = member(meta, "targets", json_type_array);
+		nr_targets = json_object_array_length(list);
+		if (!nr_targets)
+			errx(1, "empty target list");
+		targets = xalloc(nr_targets, sizeof(*targets));
+		for (size_t i = 0; i < nr_targets; i++) {
+			json_object *t = json_object_array_get_idx(list, i);
+			targets[i].ctrl = integer(t, "ctrl");
+			targets[i].nsid = integer(t, "nsid");
+			targets[i].maj = -1;
+			if (json_object_object_get(t, "major") &&
+			    json_object_object_get(t, "minor")) {
+				targets[i].maj = integer(t, "major");
+				targets[i].min = integer(t, "minor");
+			}
+			if (json_object_object_get(t, "lba_bytes")) {
+				uint64_t v = integer(t, "lba_bytes");
+				if (v < 512 || v > INT_MAX || (v & (v - 1)))
+					errx(1, "invalid recorded LBA size");
+				targets[i].lba_bytes = v;
+			}
+		}
+	}
+	geometry_known = nr_targets != 0;
+	for (size_t i = 0; i < nr_targets; i++)
+		if (!targets[i].lba_bytes)
+			geometry_known = false;
+	if (json_object_object_get(meta, "wall_offset_ns"))
+		wall_offset = integer(meta, "wall_offset_ns");
+	if (!lba_bytes && strchr("QRWC", task_sort)) {
+		if (!nr_targets)
+			errx(1, "byte sorting requires --lba-size");
+		for (size_t i = 0; i < nr_targets; i++)
+			if (!targets[i].lba_bytes)
+				errx(1, "unknown LBA size; supply --lba-size");
+	}
 	const char *header = string(meta, "header");
 	timestamp = find_field(header, "timestamp");
 	commit = find_field(header, "commit");
@@ -237,6 +363,7 @@ static void decode_record(struct event *e, const unsigned char *raw, size_t len)
 	struct layout *l = id == setup.id ? &setup : &complete;
 	if (id != l->id)
 		errx(1, "unexpected event ID %d", id);
+	e->pid = l->pid.size ? (int)scalar(raw, len, l->pid) : -1;
 	e->ctrl = scalar(raw, len, l->ctrl);
 	e->qid = scalar(raw, len, l->qid);
 	e->cid = scalar(raw, len, l->cid);
@@ -249,10 +376,13 @@ static void decode_record(struct event *e, const unsigned char *raw, size_t len)
 	struct command *cmd = &e->cmd;
 	const unsigned char *cdw = address(raw, len, l->dwords);
 	uint32_t cdw12 = get_le(cdw + 8, 4);
+	if (need_pdu)
+		memcpy(e->dwords, cdw, sizeof(e->dwords));
 
 	cmd->nsid = scalar(raw, len, l->nsid);
 	cmd->opcode = scalar(raw, len, l->opcode);
 	cmd->plid = -1;
+	cmd->deallocate = cmd->opcode == 9 && (get_le(cdw + 4, 4) & 4);
 	if (cmd->opcode == 1 || cmd->opcode == 2) {
 		cmd->slba = get_le(cdw, 8);
 		cmd->blocks = (cdw12 & 0xffff) + 1;
@@ -355,6 +485,7 @@ static void report(struct event e)
 	struct request **slot;
 	uint64_t latency = 0;
 	bool known = e.setup;
+	int submitter = e.setup ? e.pid : -1;
 
 	if (!have_first) {
 		first_ts = e.ts;
@@ -377,10 +508,14 @@ static void report(struct event e)
 		if (slot) {
 			(*slot)->collision = true;
 			collisions++;
+			if (verbose)
+				warnx("CID collision ctrl=%u qid=%u cid=%u", e.ctrl,
+				      e.qid, e.cid);
 		} else {
 			struct request *r = xalloc(1, sizeof(*r));
 			*r = key;
 			r->ts = e.ts;
+			r->pid = e.pid;
 			r->cmd = e.cmd;
 			if (!tsearch(r, &requests, compare_request))
 				err(1, "request index");
@@ -390,21 +525,48 @@ static void report(struct event e)
 		if (slot) {
 			struct request *r = *slot;
 			known = !r->collision;
+			if (known)
+				submitter = r->pid;
 			e.cmd = r->cmd;
 			latency = e.ts - r->ts;
 			tdelete(r, &requests, compare_request);
 			free(r);
 			outstanding--;
 		}
-		if (!known)
+		if (!known) {
 			unmatched++;
+			if (verbose)
+				warnx("unmatched completion ctrl=%u qid=%u cid=%u",
+				      e.ctrl, e.qid, e.cid);
+		}
 	}
-	if (known && e.cmd.nsid != namespace_id)
+	struct target *target = known ? target_for(e.ctrl, e.cmd.nsid) : NULL;
+	if (known && (nr_targets ? !target : e.cmd.nsid != namespace_id))
 		return;
 	if (e.setup)
 		setups++;
 	else
 		completions++;
+	uint64_t elapsed = e.ts - first_ts;
+	if (elapsed < window_start || elapsed >= window_end ||
+	    !(actions & (e.setup ? ACT_SETUP : ACT_COMPLETE)))
+		return;
+	if (filter_ops && (!known || e.cmd.opcode >= 256 || !op_filter[e.cmd.opcode] ||
+			   (e.cmd.opcode == 9 && !e.cmd.deallocate)))
+		return;
+	selected[e.setup]++;
+	unsigned int block_size =
+		lba_bytes ? (unsigned)lba_bytes : (target ? target->lba_bytes : 0);
+	uint64_t bytes = known ? (uint64_t)e.cmd.blocks * block_size : 0;
+	if (tasks && !quiet)
+		account_task(submitter, group_names ? task_name(submitter) : NULL,
+			     e.setup, known ? (int)e.cmd.opcode : -1, bytes);
+	if (track && known && !e.setup) {
+		tracked++;
+		total_latency += latency;
+		if (latency > max_latency)
+			max_latency = latency;
+	}
 	if (summary || no_text)
 		return;
 	bool rw = known && e.cmd.blocks;
@@ -416,6 +578,32 @@ static void report(struct event e)
 				 .present = {true, true, true, true, true, true, known,
 					     known, rw, rw, known && e.cmd.plid >= 0,
 					     known && !e.setup, !e.setup, !e.setup}};
+	if (global_format || action_format[e.setup])
+		row.comm = task_name(e.pid);
+	if (e.setup && need_pdu) {
+		row.pdu = e.dwords;
+		row.pdu_len = sizeof(e.dwords);
+	}
+	if (target && target->maj >= 0) {
+		row.present[DEV_MAJOR] = true;
+		row.present[DEV_MINOR] = true;
+		row.value[DEV_MAJOR] = target->maj;
+		row.value[DEV_MINOR] = target->min;
+	}
+	if (wall_offset && e.ts <= UINT64_MAX - wall_offset)
+		row.wall_ns = wall_offset + e.ts;
+	row.value[EVENT_PID] = e.pid;
+	row.present[EVENT_PID] = e.pid >= 0;
+	row.value[SETUP_PID] = submitter;
+	row.present[SETUP_PID] = submitter >= 0;
+	row.value[BYTE_COUNT] = bytes;
+	row.present[BYTE_COUNT] = rw && block_size;
+	row.value[SECTORS] = bytes / 512;
+	row.present[SECTORS] = rw && block_size;
+	if (rw && block_size && e.cmd.slba <= UINT64_MAX / (block_size / 512)) {
+		row.value[SECTOR] = e.cmd.slba * (block_size / 512);
+		row.present[SECTOR] = true;
+	}
 	struct output_format *fmt = action_format[e.setup];
 	if (!fmt)
 		fmt = global_format;
@@ -447,37 +635,160 @@ static void refill(struct cpu *c)
 	enqueue(e);
 }
 
-static bool parse_files(const char *input)
+struct source {
+	char prefix[PATH_MAX];
+	json_object *meta;
+};
+
+static bool load_source(struct source *src, const char *input)
 {
 	static const char *suffixes[] = {".nvmetrace.", ".nvmcmdtrace.", ".nvtrace."};
-	char path[PATH_MAX];
-	const char *suffix = NULL;
 	for (size_t i = 0; i < ARRAY_SIZE(suffixes); i++) {
-		pathf(path, "%s%smeta", input, suffixes[i]);
-		if (!access(path, F_OK)) {
-			suffix = suffixes[i];
-			break;
+		char path[PATH_MAX];
+		pathf(src->prefix, "%s%s", input, suffixes[i]);
+		pathf(path, "%smeta", src->prefix);
+		if (access(path, F_OK))
+			continue;
+		src->meta = json_object_from_file(path);
+		if (!src->meta)
+			errx(1, "invalid manifest: %s", path);
+		return true;
+	}
+	return false;
+}
+
+static void append_target(json_object *list, json_object *t, size_t previous)
+{
+	uint64_t ctrl = integer(t, "ctrl");
+	integer(t, "nsid");
+	for (size_t i = 0; i < previous; i++)
+		if (integer(json_object_array_get_idx(list, i), "ctrl") == ctrl)
+			errx(1, "overlapping controller capture; use one recording per "
+				"controller");
+	json_object_array_add(list, json_object_get(t));
+}
+
+static json_object *merge_metadata(struct source *src, size_t count)
+{
+	json_object *base = src[0].meta, *meta = NULL;
+	if (json_object_deep_copy(base, &meta, NULL))
+		errx(1, "copy metadata");
+	json_object *all_targets = json_object_new_array(),
+		    *all_cpus = json_object_new_object();
+	json_object *names = json_object_new_object();
+	for (size_t i = 0; i < count; i++) {
+		json_object *m = src[i].meta;
+		json_object *table = json_object_object_get(m, "task_names");
+		if (table && json_object_is_type(table, json_type_object)) {
+			json_object_object_foreach(table, pid, comm)
+			{
+				json_object *prior;
+				if (!json_object_object_get_ex(names, pid, &prior))
+					json_object_object_add(names, pid,
+							       json_object_get(comm));
+				else if (!json_object_equal(prior, comm))
+					json_object_object_add(names, pid, NULL);
+			}
+		}
+		uint64_t version = integer(m, "version");
+		if (strcmp(string(base, "boot_id"), string(m, "boot_id")) ||
+		    strcmp(string(m, "clock"), "mono") ||
+		    strcmp(string(m, "endian"), "little") ||
+		    integer(base, "page") != integer(m, "page") ||
+		    strcmp(string(base, "header"), string(m, "header")) ||
+		    !json_object_equal(member(base, "formats", json_type_object),
+				       member(m, "formats", json_type_object)))
+			errx(1, "incompatible capture clocks or layouts");
+		size_t previous = json_object_array_length(all_targets);
+		if (version == 1 && !json_object_object_get(m, "targets")) {
+			const char *ctrl = string(m, "controller");
+			if (strncmp(ctrl, "nvme", 4))
+				errx(1, "invalid controller");
+			json_object *t = json_object_new_object();
+			json_object_object_add(
+				t, "ctrl", json_object_new_int(number(ctrl + 4, 0)));
+			json_object_object_add(
+				t, "nsid", json_object_new_int64(integer(m, "nsid")));
+			append_target(all_targets, t, previous);
+			json_object_put(t);
+		} else if (version == 1 || version == 2) {
+			json_object *list = member(m, "targets", json_type_array);
+			if (!json_object_array_length(list))
+				errx(1, "empty target list");
+			for (size_t j = 0; j < json_object_array_length(list); j++)
+				append_target(all_targets,
+					      json_object_array_get_idx(list, j),
+					      previous);
+		} else
+			errx(1, "unsupported capture version");
+		json_object *list = member(m, "cpus", json_type_object);
+		json_object_object_foreach(list, key, info)
+		{
+			json_object *total = json_object_object_get(all_cpus, key);
+			uint64_t bytes = integer(info, "bytes");
+			if (!total) {
+				total = json_object_new_object();
+				json_object_object_add(all_cpus, key, total);
+			} else
+				bytes += integer(total, "bytes");
+			json_object_object_add(total, "bytes",
+					       json_object_new_int64(bytes));
 		}
 	}
-	if (!suffix)
-		return false;
-	json_object *meta = json_object_from_file(path);
-	init_metadata(meta);
-	loss = integer(meta, "loss");
-	for (size_t i = 0; i < nr_cpus; i++) {
-		struct cpu *c = &cpus[i];
-		struct stat st;
-		pathf(path, "%s%s%u", input, suffix, c->id);
-		c->fp = fopen(path, "rb");
-		if (!c->fp || fstat(fileno(c->fp), &st))
-			err(1, "%s", path);
-		if ((uint64_t)st.st_size != cpu_bytes(meta, c->id))
-			errx(1, "capture size mismatch: %s", path);
-		if (!st.st_size)
-			continue;
-		c->page = xalloc(page_size, 1);
-		refill(c);
+	json_object_object_add(meta, "version", json_object_new_int(2));
+	json_object_object_add(meta, "targets", all_targets);
+	json_object_object_add(meta, "task_names", names);
+	json_object_object_add(meta, "cpus", all_cpus);
+	return meta;
+}
+
+static bool parse_files(char **inputs, size_t count)
+{
+	struct source *src = xalloc(count, sizeof(*src));
+	size_t lanes = 0;
+	for (size_t i = 0; i < count; i++) {
+		if (!load_source(&src[i], inputs[i])) {
+			if (count != 1)
+				errx(1, "multi-input mode requires raw prefixes: %s",
+				     inputs[i]);
+			free(src);
+			return false;
+		}
+		lanes += json_object_object_length(
+			member(src[i].meta, "cpus", json_type_object));
+		loss += integer(src[i].meta, "loss");
 	}
+	json_object *meta =
+		count == 1 ? json_object_get(src[0].meta) : merge_metadata(src, count);
+	init_metadata(meta);
+	json_object_put(meta);
+	/* One merge cursor per (source, CPU), even when physical CPU IDs repeat. */
+	free(cpus);
+	cpus = xalloc(lanes, sizeof(*cpus));
+	nr_cpus = lanes;
+	size_t lane = 0;
+	for (size_t i = 0; i < count; i++) {
+		json_object *list = member(src[i].meta, "cpus", json_type_object);
+		json_object_object_foreach(list, key, info)
+		{
+			char path[PATH_MAX];
+			struct stat st;
+			struct cpu *c = &cpus[lane++];
+			c->id = number(key, 0);
+			pathf(path, "%s%u", src[i].prefix, c->id);
+			c->fp = fopen(path, "rb");
+			if (!c->fp || fstat(fileno(c->fp), &st))
+				err(1, "%s", path);
+			if ((uint64_t)st.st_size != integer(info, "bytes"))
+				errx(1, "capture size mismatch: %s", path);
+			if (!st.st_size)
+				continue;
+			c->page = xalloc(page_size, 1);
+			refill(c);
+		}
+		json_object_put(src[i].meta);
+	}
+	free(src);
 	while (nr_events) {
 		struct event e = dequeue();
 		report(e);
@@ -487,7 +798,6 @@ static bool parse_files(const char *input)
 		fclose(cpus[i].fp);
 		free(cpus[i].page);
 	}
-	json_object_put(meta);
 	return true;
 }
 
@@ -569,8 +879,15 @@ static void parse_stream(FILE *input)
 			for (size_t i = 0; i < nr_cpus; i++)
 				if (cpus[i].progress < mark)
 					mark = cpus[i].progress;
-			while (nr_events && heap[0].ts < mark)
+			unsigned int ready = 0;
+			while (nr_events && heap[0].ts < mark) {
 				report(dequeue());
+				if (batch && ++ready == batch) {
+					if (fflush(out))
+						err(1, "flush batch");
+					ready = 0;
+				}
+			}
 			if (fflush(out))
 				err(1, "output");
 		} else if (h[0] == 'E') {
@@ -609,11 +926,34 @@ static void usage(FILE *fp)
 	      "  -F, --format-spec A,FMT     Override setup (S) or complete (C); "
 	      "repeatable\n"
 	      "      --qid N                 Select queue N for analysis\n"
-	      "  -s, --summary, --verify     Print verification counts only\n"
+	      "  -s, --per-program-stats     Summary by setup-context task ID (-1 "
+	      "unknown)\n"
+	      "      --hash-by-name          Group known cached task names (-h with "
+	      "input)\n"
+	      "  -S, --sort-program-stats K  Sort by N (name), q/r/w/c counts or "
+	      "Q/R/W/C bytes\n"
+	      "      --lba-size BYTES        Override logical block size for selected "
+	      "devices\n"
+	      "  -a ACTION, -A HEX           setup/complete (mask 1/2/3); "
+	      "read/write/flush/discard\n"
+	      "  -w, --stopwatch [START:]END Relative seconds; end excluded\n"
+	      "  -t, --track-ios             Summarize matched setup-to-complete "
+	      "latency\n"
+	      "  -b, --batch COUNT           Flush safe live rows in batches of COUNT\n"
+	      "  -v, --verbose               Diagnose individual matching errors\n"
+	      "  -V, --version               Print version\n"
+	      "      --trace-version 1|2     Require this native metadata version\n"
+	      "  -M, --no-msgs               Native dumps contain no block "
+	      "notification messages\n"
+	      "      --summary, --verify     Print verification counts only\n"
 	      "      --strict                Exit 2 on loss, empty setup, or "
 	      "correlation errors\n"
 	      "  -h, --help                  Show this help\n\n"
 	      "Format: %a action code, %c CPU, %T seconds, %t nanosecond fraction,\n"
+	      "        %D block major,minor (%M major, %m minor) if recorded,\n"
+	      "        %C cached task name, %P setup CDW10..15 hex bytes,\n"
+	      "        %z local clock time from capture anchor (if available),\n"
+	      "        %p event TID, %d R/W/F, %S sector, %n sectors, %N bytes,\n"
 	      "        %u matched latency (us), %e NVMe status, %% percent.\n"
 	      "        %{time_ns,cpu,ctrl,qid,cid,action,nsid,opcode,slba,nlb,plid,\n"
 	      "          setup_complete_ns,status,retries} (one name per conversion).\n"
@@ -625,29 +965,109 @@ static void usage(FILE *fp)
 
 int main(int argc, char **argv)
 {
-	static const struct option opts[] = {
-		{"summary", 0, NULL, 's'},	  {"verify", 0, NULL, 's'},
-		{"strict", 0, NULL, 'S'},	  {"qid", 1, NULL, 256},
-		{"format", 1, NULL, 257},	  {"format-spec", 1, NULL, 'F'},
-		{"input", 1, NULL, 'i'},	  {"output", 1, NULL, 'o'},
-		{"dump-binary", 1, NULL, 'd'},	  {"input-directory", 1, NULL, 'D'},
-		{"no-text-output", 0, NULL, 'O'}, {"quiet", 0, NULL, 'q'},
-		{"help", 0, NULL, 'h'},		  {0}};
-	char *input = NULL, *output = NULL, *directory = NULL, *binary = NULL;
+	static const struct option opts[] = {{"hash-by-name", 0, NULL, 262},
+					     {"act-mask", 1, NULL, 'a'},
+					     {"set-mask", 1, NULL, 'A'},
+					     {"stopwatch", 1, NULL, 'w'},
+					     {"track-ios", 0, NULL, 't'},
+					     {"verbose", 0, NULL, 'v'},
+					     {"version", 0, NULL, 'V'},
+					     {"batch", 1, NULL, 'b'},
+					     {"per-program-stats", 0, NULL, 's'},
+					     {"sort-program-stats", 1, NULL, 'S'},
+					     {"trace-version", 1, NULL, 261},
+					     {"no-msgs", 0, NULL, 'M'},
+					     {"lba-size", 1, NULL, 260},
+					     {"summary", 0, NULL, 258},
+					     {"verify", 0, NULL, 258},
+					     {"strict", 0, NULL, 259},
+					     {"qid", 1, NULL, 256},
+					     {"format", 1, NULL, 257},
+					     {"format-spec", 1, NULL, 'F'},
+					     {"input", 1, NULL, 'i'},
+					     {"output", 1, NULL, 'o'},
+					     {"dump-binary", 1, NULL, 'd'},
+					     {"input-directory", 1, NULL, 'D'},
+					     {"no-text-output", 0, NULL, 'O'},
+					     {"quiet", 0, NULL, 'q'},
+					     {"help", 0, NULL, 'h'},
+					     {0}};
+	char **inputs = xalloc(argc, sizeof(*inputs));
+	char **paths = xalloc(argc, sizeof(*paths));
+	size_t input_count = 0;
+	char *output = NULL, *directory = NULL, *binary = NULL;
 	char path[PATH_MAX];
 	int opt;
-	while ((opt = getopt_long(argc, argv, "i:o:d:D:f:F:Oqsh", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "i:o:d:D:f:F:Oqsha:A:w:tb:vVMS:", opts,
+				  NULL)) != -1) {
 		switch (opt) {
 		case 'i':
-			input = optarg;
+			inputs[input_count++] = optarg;
 			break;
 		case 'o':
 			output = optarg;
 			break;
 		case 's':
+			tasks = true; /* fall through */
+		case 258:
 			summary = true;
 			break;
 		case 'S':
+			if (strlen(optarg) != 1 || !strchr("NqQrRwWcC", *optarg))
+				errx(1, "invalid task sort key");
+			task_sort = *optarg;
+			if (task_sort == 'N')
+				group_names = true;
+			tasks = true;
+			summary = true;
+			break;
+		case 261:
+			expected_version = number(optarg, 1);
+			if (expected_version > 2)
+				errx(1, "expected native version 1 or 2");
+			break;
+		case 'M': /* Native streams contain only command events. */
+			break;
+		case 262:
+			group_names = true;
+			tasks = true;
+			break;
+		case 260:
+			lba_bytes = number(optarg, 512);
+			if (lba_bytes & (lba_bytes - 1))
+				errx(1, "expected power-of-two LBA size");
+			break;
+		case 'a':
+			if (!strcmp(optarg, "read") || !strcmp(optarg, "write") ||
+			    !strcmp(optarg, "flush") || !strcmp(optarg, "discard")) {
+				unsigned int op = !strcmp(optarg, "read")    ? 2
+						  : !strcmp(optarg, "write") ? 1
+						  : !strcmp(optarg, "flush") ? 0
+									     : 9;
+				op_filter[op] = true;
+				filter_ops = true;
+			} else
+				actions |= action_mask(optarg, false);
+			break;
+		case 'A':
+			actions = action_mask(optarg, true);
+			break;
+		case 'w':
+			set_window(optarg);
+			break;
+		case 'b':
+			batch = number(optarg, 1);
+			break;
+		case 'v':
+			verbose++;
+			break;
+		case 't':
+			track = true;
+			break;
+		case 'V':
+			puts("nvmeparse " TOOL_VERSION);
+			return 0;
+		case 259:
 			strict = true;
 			break;
 		case 256:
@@ -686,6 +1106,11 @@ int main(int argc, char **argv)
 			break;
 		}
 		case 'h':
+			if (argc > 2 && !strcmp(argv[optind - 1], "-h")) {
+				group_names = true;
+				tasks = true;
+				break;
+			}
 			usage(stdout);
 			return 0;
 		default:
@@ -693,16 +1118,30 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
-	if (!input && optind + 1 == argc)
-		input = argv[optind++];
-	if (!input || optind != argc) {
+	need_pdu =
+		format_needs_pdu(global_format) || format_needs_pdu(action_format[1]);
+	if (!actions)
+		actions = ACT_ALL;
+
+	while (optind < argc)
+		inputs[input_count++] = argv[optind++];
+	if (!input_count) {
 		usage(stderr);
 		return 1;
 	}
-	if (directory && *input != '/' && strcmp(input, "-")) {
-		pathf(path, "%s/%s", directory, input);
-		input = path;
+	for (size_t i = 0; i < input_count; i++) {
+		if (directory && *inputs[i] != '/' && strcmp(inputs[i], "-")) {
+			pathf(path, "%s/%s", directory, inputs[i]);
+			inputs[i] = paths[i] = strdup(path);
+			if (!inputs[i])
+				err(1, "input path");
+		}
 	}
+	char *input = inputs[0];
+	if (input_count > 1)
+		for (size_t i = 0; i < input_count; i++)
+			if (!strcmp(inputs[i], "-"))
+				errx(1, "stdin requires single-input mode");
 	if (binary && !strcmp(binary, "-") && !no_text &&
 	    (!output || !strcmp(output, "-")))
 		errx(1, "binary stdout requires -O or a separate text output file");
@@ -719,7 +1158,7 @@ int main(int argc, char **argv)
 		print_table(out, sep, NULL);
 	if (!strcmp(input, "-"))
 		parse_stream(stdin);
-	else if (!parse_files(input)) {
+	else if (!parse_files(inputs, input_count)) {
 		FILE *fp = fopen(input, "rb");
 		if (!fp)
 			err(1, "cannot open capture prefix or dump %s", input);
@@ -740,6 +1179,24 @@ int main(int argc, char **argv)
 			" unmatched_complete=%" PRIu64 " loss=%" PRIu64
 			" outstanding=%" PRIu64 "\n",
 			setups, completions, collisions, unmatched, loss, outstanding);
+	FILE *stats_out = summary && !no_text ? out : stderr;
+	if (!quiet && (actions != ACT_ALL || filter_ops || window_start ||
+		       window_end != UINT64_MAX))
+		fprintf(stats_out,
+			"selected_setup=%" PRIu64 " selected_complete=%" PRIu64 "\n",
+			selected[1], selected[0]);
+	if (!quiet && track)
+		fprintf(stats_out,
+			"matched=%" PRIu64 " mean_ns=%.1Lf max_ns=%" PRIu64 "\n",
+			tracked, tracked ? total_latency / tracked : 0.L, max_latency);
+	if (tasks && !quiet)
+		print_tasks(stats_out, task_sort, lba_bytes != 0 || geometry_known);
+	json_object_put(task_names);
+	free(targets);
+	for (size_t i = 0; i < input_count; i++)
+		free(paths[i]);
+	free(paths);
+	free(inputs);
 	if (ferror(out) || fclose(out))
 		err(1, "output");
 	free_format(global_format);

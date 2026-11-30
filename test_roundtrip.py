@@ -113,6 +113,56 @@ class CaptureTest(unittest.TestCase):
                 self.assertEqual(old.stdout.decode(),result.stdout)
                 for part in ('meta','0','1'):
                     Path(tmp+'/old.'+legacy+'.'+part).unlink()
+            # Setup and completion on different tasks; the owner of a matched I/O
+            # is the setup context, even when reporting only the completion.
+            for name in ('setup', 'complete'):
+                meta['formats'][name] += fmt([('u16','common_pid',2,2)])
+            meta.update(boot_id='fixture-boot', clock='mono', controller='nvme0')
+            manifest.write_text(json.dumps(meta))
+            for cpu in range(2):
+                file = Path(path+str(cpu))
+                page = bytearray(file.read_bytes())
+                struct.pack_into('<H', page, 22, 42+cpu)
+                file.write_bytes(page)
+            common_args = [PARSER,'-i',prefix,'--strict','--lba-size','4096']
+            window = subprocess.run(common_args+['-w','.000000123:.000000124',
+                '-A','2','-f',r'%a %p %{setup_pid} %d %N %S %n %{setup_complete_ns}\n'],
+                capture_output=True,text=True,check=True)
+            self.assertEqual(window.stdout,'C 43 42 W 32768 32768 64 123\n')
+            stats = subprocess.run(common_args+['-S','W','-t'],capture_output=True,text=True,check=True)
+            self.assertIn('setup_tid=42 setup=1 read=0 write=1 complete=1',stats.stdout)
+            self.assertIn('matched=1 mean_ns=123.0 max_ns=123',stats.stdout)
+            self.assertNotEqual(subprocess.run(common_args+['-w','1:1'],capture_output=True).returncode,0)
+            self.assertNotEqual(subprocess.run(common_args+['-A','4'],capture_output=True).returncode,0)
+            meta['task_names']={'42':'fio-worker','43':'irq-thread'}
+            meta['targets']=[dict(ctrl=0,nsid=3,lba_bytes=4096,major=259,minor=2)]
+            manifest.write_text(json.dumps(meta))
+            task_fmt=subprocess.run([PARSER,prefix,'-a','complete','-q','-f',r'%C %D %M:%m %N\n'],
+                                    capture_output=True,text=True,check=True)
+            self.assertEqual(task_fmt.stdout,'irq-thread 259,2   259:2 32768\n')
+            by_name=subprocess.run([PARSER,prefix,'-S','N'],capture_output=True,text=True,check=True)
+            self.assertIn('setup_comm=fio-worker setup=1',by_name.stdout)
+            by_bytes=subprocess.run([PARSER,prefix,'-S','W'],capture_output=True,text=True,check=True)
+            self.assertIn('write_bytes=32768',by_bytes.stdout)
+            payload=subprocess.run([PARSER,prefix,'-a','setup','-q','-f','%P'],capture_output=True,text=True,check=True)
+            self.assertEqual(payload.stdout,Path(path+'0').read_bytes()[40:64].hex(' '))
+            del meta['targets']
+            manifest.write_text(json.dumps(meta))
+            other = tmp+'/other'
+            other_meta = dict(meta, controller='nvme1')
+            other_manifest = Path(other+'.nvmetrace.meta')
+            other_manifest.write_text(json.dumps(other_meta))
+            for cpu in range(2):
+                page = bytearray(Path(path+str(cpu)).read_bytes())
+                struct.pack_into('<I',page,24,1)
+                struct.pack_into('<Q',page,0,110+123*cpu)
+                Path(other+'.nvmetrace.'+str(cpu)).write_bytes(page)
+            multi = subprocess.run(common_args+['-i',other,'-q','-f',r'%{ctrl} %a\n'],
+                                   capture_output=True,text=True,check=True)
+            self.assertEqual(multi.stdout,'0 S\n1 S\n0 C\n1 C\n')
+            other_meta['boot_id']='different-boot'
+            other_manifest.write_text(json.dumps(other_meta))
+            self.assertNotEqual(subprocess.run(common_args+['-i',other],capture_output=True).returncode,0)
             meta['loss']=1
             manifest.write_text(json.dumps(meta))
             self.assertEqual(subprocess.run(cmd,capture_output=True).returncode,2)

@@ -99,3 +99,21 @@ char *contents(const char *path)
 	fclose(fp);
 	return data;
 }
+
+int action_mask(const char *arg, bool numeric)
+{
+	if (numeric) {
+		char *end;
+		unsigned long mask = strtoul(arg, &end, 16);
+		if (!*arg || *end || !mask || mask > ACT_ALL)
+			errx(1, "NVMe action mask must be 1, 2, or 3");
+		return mask;
+	}
+	if (!strcmp(arg, "setup") || !strcmp(arg, "S"))
+		return ACT_SETUP;
+	if (!strcmp(arg, "complete") || !strcmp(arg, "C"))
+		return ACT_COMPLETE;
+	if (!strcmp(arg, "all"))
+		return ACT_ALL;
+	errx(1, "unknown NVMe action %s", arg);
+}
