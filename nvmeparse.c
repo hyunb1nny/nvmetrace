@@ -2,7 +2,9 @@
 #include <inttypes.h>
 #include <search.h>
 #include <sys/stat.h>
-#include "common.h"
+#include "output.h"
+
+#define DUMP_MAGIC "NVMDMP1\n"
 
 struct field {
 	size_t offset, size;
@@ -20,6 +22,8 @@ struct command {
 };
 
 struct event {
+	unsigned char *raw;
+	size_t raw_len;
 	uint64_t ts, order;
 	unsigned int cpu, ctrl, qid, cid, status, retries;
 	bool setup;
@@ -54,7 +58,23 @@ static unsigned int namespace_id;
 static int qid_filter = -1;
 static bool summary, strict, have_first;
 static char sep = '\t';
-static FILE *out;
+static FILE *out, *dump;
+static uint64_t dumped;
+static bool no_text, quiet;
+static struct output_format *global_format, *action_format[2];
+
+static void dump_frame(char type, unsigned int cpu, const void *a, size_t na,
+		       const void *b, size_t nb)
+{
+	unsigned char h[9] = {type};
+	if (na + nb > MAX_FRAME)
+		errx(1, "dump record too large");
+	put_le(h + 1, cpu, 4);
+	put_le(h + 5, na + nb, 4);
+	if (fwrite(h, 1, 9, dump) != 9 || fwrite(a, 1, na, dump) != na ||
+	    (nb && fwrite(b, 1, nb, dump) != nb))
+		err(1, "write binary dump");
+}
 
 static json_object *member(json_object *obj, const char *name, enum json_type type)
 {
@@ -151,6 +171,13 @@ static void init_metadata(json_object *meta)
 {
 	if (integer(meta, "version") != 1 || strcmp(string(meta, "endian"), "little"))
 		errx(1, "unsupported capture ABI");
+	if (dump) {
+		const char *header =
+			json_object_to_json_string_ext(meta, JSON_C_TO_STRING_PLAIN);
+		if (fwrite(DUMP_MAGIC, 1, 8, dump) != 8)
+			err(1, "write dump header");
+		dump_frame('H', 0, header, strlen(header), NULL, 0);
+	}
 	page_size = integer(meta, "page");
 	if (!page_size || page_size > MAX_FRAME)
 		errx(1, "invalid page size");
@@ -201,6 +228,11 @@ static void decode_record(struct event *e, const unsigned char *raw, size_t len)
 {
 	if (len < 2)
 		errx(1, "short trace event");
+	if (dump) {
+		e->raw = xalloc(len, 1);
+		memcpy(e->raw, raw, len);
+		e->raw_len = len;
+	}
 	int id = get_le(raw, 2);
 	struct layout *l = id == setup.id ? &setup : &complete;
 	if (id != l->id)
@@ -317,13 +349,6 @@ static int compare_request(const void *left, const void *right)
 	return (a->cid > b->cid) - (a->cid < b->cid);
 }
 
-static void column(bool present, uint64_t value)
-{
-	fputc(sep, out);
-	if (present)
-		fprintf(out, "%" PRIu64, value);
-}
-
 static void report(struct event e)
 {
 	struct request key = {.ctrl = e.ctrl, .qid = e.qid, .cid = e.cid};
@@ -338,6 +363,13 @@ static void report(struct event e)
 	if (e.ts < last_ts)
 		errx(1, "event arrived behind the ordering boundary");
 	last_ts = e.ts;
+	if (dump) {
+		unsigned char ts[8];
+		put_le(ts, e.ts, 8);
+		dump_frame('R', cpus[e.cpu].id, ts, 8, e.raw, e.raw_len);
+		free(e.raw);
+		dumped++;
+	}
 	if (qid_filter >= 0 && e.qid != (unsigned int)qid_filter)
 		return;
 	slot = tfind(&key, &requests, compare_request);
@@ -373,23 +405,24 @@ static void report(struct event e)
 		setups++;
 	else
 		completions++;
-	if (summary)
+	if (summary || no_text)
 		return;
-	fprintf(out, "%" PRIu64, e.ts - first_ts);
-	column(true, cpus[e.cpu].id);
-	column(true, e.ctrl);
-	column(true, e.qid);
-	column(true, e.cid);
-	fprintf(out, "%c%s", sep, e.setup ? "setup" : "complete");
-	column(known, e.cmd.nsid);
-	column(known, e.cmd.opcode);
-	column(known && e.cmd.blocks, e.cmd.slba);
-	column(known && e.cmd.blocks, e.cmd.blocks);
-	column(known && e.cmd.plid >= 0, e.cmd.plid);
-	column(known && !e.setup, latency);
-	column(!e.setup, e.status);
-	column(!e.setup, e.retries);
-	fputc('\n', out);
+	bool rw = known && e.cmd.blocks;
+	struct output_row row = {.setup = e.setup,
+				 .value = {e.ts - first_ts, cpus[e.cpu].id, e.ctrl,
+					   e.qid, e.cid, 0, e.cmd.nsid, e.cmd.opcode,
+					   e.cmd.slba, e.cmd.blocks, e.cmd.plid,
+					   latency, e.status, e.retries},
+				 .present = {true, true, true, true, true, true, known,
+					     known, rw, rw, known && e.cmd.plid >= 0,
+					     known && !e.setup, !e.setup, !e.setup}};
+	struct output_format *fmt = action_format[e.setup];
+	if (!fmt)
+		fmt = global_format;
+	if (fmt)
+		print_format(out, fmt, &row);
+	else
+		print_table(out, sep, &row);
 }
 
 static uint64_t cpu_bytes(json_object *meta, unsigned int cpu)
@@ -414,7 +447,7 @@ static void refill(struct cpu *c)
 	enqueue(e);
 }
 
-static void parse_files(const char *input)
+static bool parse_files(const char *input)
 {
 	static const char *suffixes[] = {".nvmetrace.", ".nvmcmdtrace.", ".nvtrace."};
 	char path[PATH_MAX];
@@ -427,7 +460,7 @@ static void parse_files(const char *input)
 		}
 	}
 	if (!suffix)
-		errx(1, "no capture metadata for %s", input);
+		return false;
 	json_object *meta = json_object_from_file(path);
 	init_metadata(meta);
 	loss = integer(meta, "loss");
@@ -455,6 +488,7 @@ static void parse_files(const char *input)
 		free(cpus[i].page);
 	}
 	json_object_put(meta);
+	return true;
 }
 
 static struct cpu *lookup_cpu(unsigned int id)
@@ -465,18 +499,21 @@ static struct cpu *lookup_cpu(unsigned int id)
 	errx(1, "unknown CPU %u", id);
 }
 
-static void parse_pipe(void)
+static void parse_stream(FILE *input)
 {
 	char magic[sizeof(MAGIC) - 1];
 	unsigned char *buf = NULL;
 	size_t allocated = 0;
-	signal(SIGINT, SIG_IGN);
-	read_exact(stdin, magic, sizeof(magic));
-	if (memcmp(magic, MAGIC, sizeof(magic)))
+	if (input == stdin)
+		signal(SIGINT, SIG_IGN);
+	read_exact(input, magic, sizeof(magic));
+	bool merged = !memcmp(magic, DUMP_MAGIC, sizeof(magic));
+	uint64_t records = 0;
+	if (!merged && memcmp(magic, MAGIC, sizeof(magic)))
 		errx(1, "unknown capture stream");
 	for (;;) {
 		unsigned char h[9];
-		read_exact(stdin, h, sizeof(h));
+		read_exact(input, h, sizeof(h));
 		size_t len = get_le(h + 5, 4);
 		if (len > MAX_FRAME)
 			errx(1, "oversized frame");
@@ -485,7 +522,7 @@ static void parse_pipe(void)
 			free(buf);
 			buf = xalloc(allocated, 1);
 		}
-		read_exact(stdin, buf, len);
+		read_exact(input, buf, len);
 		buf[len] = 0;
 		if (!cpus) {
 			if (h[0] != 'H')
@@ -493,6 +530,21 @@ static void parse_pipe(void)
 			json_object *meta = json_tokener_parse((char *)buf);
 			init_metadata(meta);
 			json_object_put(meta);
+		} else if (merged && h[0] == 'R') {
+			if (len < 10 || len - 8 > page_size)
+				errx(1, "invalid merged record");
+			struct event e = {.ts = get_le(buf, 8),
+					  .cpu = lookup_cpu(get_le(h + 1, 4)) - cpus};
+			decode_record(&e, buf + 8, len - 8);
+			report(e);
+			records++;
+		} else if (merged && h[0] == 'E') {
+			if (len != 16 || get_le(buf, 8) != records)
+				errx(1, "invalid merged trailer");
+			loss = get_le(buf + 8, 8);
+			break;
+		} else if (merged) {
+			errx(1, "invalid merged frame");
 		} else if (h[0] == 'P') {
 			struct event e;
 			struct cpu *c = lookup_cpu(get_le(h + 1, 4));
@@ -543,23 +595,48 @@ static void parse_pipe(void)
 
 static void usage(FILE *fp)
 {
-	fputs("Usage: nvmeparse -i PREFIX|- [-o FILE] [-s|--verify] [--strict]\n"
-	      "       [--qid QID] [--format text|csv]\n",
+	fputs("Usage: nvmeparse [options] -i PREFIX|DUMP|-\n"
+	      "  -i, --input NAME            Capture prefix, merged dump, or stdin "
+	      "(-)\n"
+	      "  -D, --input-directory DIR   Resolve relative input under DIR\n"
+	      "  -d, --dump-binary FILE      Save all merged raw NVMe events (or - for "
+	      "stdout)\n"
+	      "  -o, --output FILE           Text destination (default: stdout)\n"
+	      "  -O, --no-text-output        Suppress text rows; use with -d\n"
+	      "  -q, --quiet                 Suppress final statistics\n"
+	      "  -f, --format FMT            Format all actions; --format text|csv "
+	      "selects a table\n"
+	      "  -F, --format-spec A,FMT     Override setup (S) or complete (C); "
+	      "repeatable\n"
+	      "      --qid N                 Select queue N for analysis\n"
+	      "  -s, --summary, --verify     Print verification counts only\n"
+	      "      --strict                Exit 2 on loss, empty setup, or "
+	      "correlation errors\n"
+	      "  -h, --help                  Show this help\n\n"
+	      "Format: %a action code, %c CPU, %T seconds, %t nanosecond fraction,\n"
+	      "        %u matched latency (us), %e NVMe status, %% percent.\n"
+	      "        %{time_ns,cpu,ctrl,qid,cid,action,nsid,opcode,slba,nlb,plid,\n"
+	      "          setup_complete_ns,status,retries} (one name per conversion).\n"
+	      "        Optional width, left (-) or zero padding; escapes \\n \\t \\r "
+	      "\\b \\\\.\n"
+	      "Example: nvmeparse -D traces -i run -f '%T.%t %a %{qid} %{plid}\\n'\n",
 	      fp);
 }
 
 int main(int argc, char **argv)
 {
-	static const struct option opts[] = {{"summary", 0, NULL, 's'},
-					     {"verify", 0, NULL, 's'},
-					     {"strict", 0, NULL, 'S'},
-					     {"qid", 1, NULL, 'q'},
-					     {"format", 1, NULL, 'f'},
-					     {"help", 0, NULL, 'h'},
-					     {0}};
-	char *input = NULL, *output = NULL;
+	static const struct option opts[] = {
+		{"summary", 0, NULL, 's'},	  {"verify", 0, NULL, 's'},
+		{"strict", 0, NULL, 'S'},	  {"qid", 1, NULL, 256},
+		{"format", 1, NULL, 257},	  {"format-spec", 1, NULL, 'F'},
+		{"input", 1, NULL, 'i'},	  {"output", 1, NULL, 'o'},
+		{"dump-binary", 1, NULL, 'd'},	  {"input-directory", 1, NULL, 'D'},
+		{"no-text-output", 0, NULL, 'O'}, {"quiet", 0, NULL, 'q'},
+		{"help", 0, NULL, 'h'},		  {0}};
+	char *input = NULL, *output = NULL, *directory = NULL, *binary = NULL;
+	char path[PATH_MAX];
 	int opt;
-	while ((opt = getopt_long(argc, argv, "i:o:sh", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "i:o:d:D:f:F:Oqsh", opts, NULL)) != -1) {
 		switch (opt) {
 		case 'i':
 			input = optarg;
@@ -573,17 +650,41 @@ int main(int argc, char **argv)
 		case 'S':
 			strict = true;
 			break;
-		case 'q':
+		case 256:
 			qid_filter = number(optarg, 0);
 			break;
-		case 'f':
-			if (!strcmp(optarg, "csv"))
-				sep = ',';
-			else if (!strcmp(optarg, "text"))
-				sep = '\t';
-			else
-				errx(1, "unknown output format");
+		case 'D':
+			directory = optarg;
 			break;
+		case 'd':
+			binary = optarg;
+			break;
+		case 'O':
+			no_text = true;
+			break;
+		case 'q':
+			quiet = true;
+			break;
+		case 257:
+			if (!strcmp(optarg, "text") || !strcmp(optarg, "csv")) {
+				sep = *optarg == 'c' ? ',' : '\t';
+				free_format(global_format);
+				global_format = NULL;
+				break;
+			}
+			/* fall through */
+		case 'f':
+			free_format(global_format);
+			global_format = compile_format(optarg);
+			break;
+		case 'F': {
+			if ((*optarg != 'S' && *optarg != 'C') || optarg[1] != ',')
+				errx(1, "expected S,FORMAT or C,FORMAT");
+			int i = *optarg == 'S';
+			free_format(action_format[i]);
+			action_format[i] = compile_format(optarg + 2);
+			break;
+		}
 		case 'h':
 			usage(stdout);
 			return 0;
@@ -592,32 +693,58 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+	if (!input && optind + 1 == argc)
+		input = argv[optind++];
 	if (!input || optind != argc) {
 		usage(stderr);
 		return 1;
 	}
+	if (directory && *input != '/' && strcmp(input, "-")) {
+		pathf(path, "%s/%s", directory, input);
+		input = path;
+	}
+	if (binary && !strcmp(binary, "-") && !no_text &&
+	    (!output || !strcmp(output, "-")))
+		errx(1, "binary stdout requires -O or a separate text output file");
 	out = output && strcmp(output, "-") ? fopen(output, "wx") : stdout;
 	if (!out)
 		err(1, "%s", output);
-	if (!summary) {
-		char header[] = "time_ns cpu ctrl qid cid action nsid opcode slba nlb "
-				"plid setup_complete_ns status retries";
-		for (char *p = header; *p; p++)
-			if (*p == ' ')
-				*p = sep;
-		fprintf(out, "%s\n", header);
+	if (binary) {
+		dump = !strcmp(binary, "-") ? stdout : fopen(binary, "wbx");
+		if (!dump)
+			err(1, "%s", binary);
 	}
+	if (!no_text && !summary && !global_format && !action_format[0] &&
+	    !action_format[1])
+		print_table(out, sep, NULL);
 	if (!strcmp(input, "-"))
-		parse_pipe();
-	else
-		parse_files(input);
-	fprintf(summary ? out : stderr,
-		"setup=%" PRIu64 " complete=%" PRIu64 " collision=%" PRIu64
-		" unmatched_complete=%" PRIu64 " loss=%" PRIu64 " outstanding=%" PRIu64
-		"\n",
-		setups, completions, collisions, unmatched, loss, outstanding);
+		parse_stream(stdin);
+	else if (!parse_files(input)) {
+		FILE *fp = fopen(input, "rb");
+		if (!fp)
+			err(1, "cannot open capture prefix or dump %s", input);
+		parse_stream(fp);
+		fclose(fp);
+	}
+	if (dump) {
+		unsigned char trailer[16];
+		put_le(trailer, dumped, 8);
+		put_le(trailer + 8, loss, 8);
+		dump_frame('E', 0, trailer, sizeof(trailer), NULL, 0);
+		if (fflush(dump) || (dump != stdout && fclose(dump)))
+			err(1, "binary output");
+	}
+	if (!quiet)
+		fprintf(summary && !no_text ? out : stderr,
+			"setup=%" PRIu64 " complete=%" PRIu64 " collision=%" PRIu64
+			" unmatched_complete=%" PRIu64 " loss=%" PRIu64
+			" outstanding=%" PRIu64 "\n",
+			setups, completions, collisions, unmatched, loss, outstanding);
 	if (ferror(out) || fclose(out))
 		err(1, "output");
+	free_format(global_format);
+	free_format(action_format[0]);
+	free_format(action_format[1]);
 	if (requests)
 		tdestroy(requests, free);
 	free(heap);

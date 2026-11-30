@@ -114,16 +114,36 @@ static json_object *configure(int ctrl, int nsid, int kb, int count, int actions
 
 static void usage(FILE *fp)
 {
-	fputs("Usage: nvmetrace -d DEVICE [-w SECONDS] [-o PREFIX|-] [-a "
-	      "setup|complete]\n"
-	      "       [-b SUBBUF_KiB] [-n COUNT] [--snapshot] [--check] [--strict]\n"
-	      "       [--backend tracefs] (defaults: Ctrl-C, 512 KiB, 4 buffers)\n",
+	fputs("Usage: nvmetrace [options] -d DEVICE\n"
+	      "  -d, --dev DEVICE            PCIe NVMe generic namespace (e.g. "
+	      "/dev/ng0n1)\n"
+	      "  -a, --act-mask ACTION       setup or complete; repeatable (default: "
+	      "both)\n"
+	      "  -w, --stopwatch SECONDS     Stop after SECONDS (default: until "
+	      "interrupted)\n"
+	      "  -b, --buffer-size KIB       Sub-buffer size in KiB (default: 512)\n"
+	      "  -n, --num-sub-buffers N     Sub-buffers per CPU (default: 4)\n"
+	      "  -o, --output PREFIX         Per-CPU files (default: trace); - streams "
+	      "to stdout\n"
+	      "  -D, --output-dir DIR        Prepend DIR to relative output prefixes\n"
+	      "      --snapshot              Drain CPU buffers only after capture "
+	      "stops\n"
+	      "      --backend NAME          Capture backend (tracefs)\n"
+	      "      --check                 Check device and tracefs configuration, "
+	      "then exit\n"
+	      "      --strict                Exit 2 when the kernel reports loss\n"
+	      "  -h, --help                  Show this help\n\n"
+	      "Example: nvmetrace -d /dev/ng0n1 -w 10 -o - | nvmeparse -i -\n",
 	      fp);
 }
 
 int main(int argc, char **argv)
 {
-	static const struct option opts[] = {{"stopwatch", 1, NULL, 'w'},
+	static const struct option opts[] = {{"dev", 1, NULL, 'd'},
+					     {"act-mask", 1, NULL, 'a'},
+					     {"output", 1, NULL, 'o'},
+					     {"output-dir", 1, NULL, 'D'},
+					     {"stopwatch", 1, NULL, 'w'},
 					     {"buffer-size", 1, NULL, 'b'},
 					     {"num-sub-buffers", 1, NULL, 'n'},
 					     {"backend", 1, NULL, 'B'},
@@ -132,14 +152,18 @@ int main(int argc, char **argv)
 					     {"strict", 0, NULL, 'T'},
 					     {"help", 0, NULL, 'h'},
 					     {0}};
-	const char *device = NULL, *prefix = "trace";
+	const char *device = NULL, *prefix = "trace", *directory = NULL;
+	char path[PATH_MAX];
 	bool snapshot = false, check = false, strict = false;
 	int ctrl, nsid, seconds = 0, kb = 512, count = 4, actions = 0, opt;
 
-	while ((opt = getopt_long(argc, argv, "d:w:o:a:b:n:h", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "d:w:o:D:a:b:n:h", opts, NULL)) != -1) {
 		switch (opt) {
 		case 'd':
 			device = optarg;
+			break;
+		case 'D':
+			directory = optarg;
 			break;
 		case 'o':
 			prefix = optarg;
@@ -181,6 +205,12 @@ int main(int argc, char **argv)
 			usage(stderr);
 			return 1;
 		}
+	}
+	if (!device && optind + 1 == argc)
+		device = argv[optind++];
+	if (directory && *prefix != '/' && strcmp(prefix, "-")) {
+		pathf(path, "%s/%s", directory, prefix);
+		prefix = path;
 	}
 	if (!device || optind != argc || (unsigned int)kb > MAX_FRAME / 1024) {
 		usage(stderr);

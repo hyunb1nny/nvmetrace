@@ -38,6 +38,40 @@ class CaptureTest(unittest.TestCase):
             cmd=[PARSER,'-i',prefix,'--strict','--format','csv']
             result=subprocess.run(cmd,capture_output=True,text=True,check=True)
             self.assertIn('123,1,0,4,7,complete,3,1,4096,8,5,123,0,0',result.stdout)
+            Path(prefix).write_text("unrelated file sharing the prefix")
+            base = [PARSER, '--input-directory', tmp, '--input', 'run', '-q']
+            formatted = subprocess.run(
+                base + ['-f', r'%T.%t %a %02c %{qid} %%\n',
+                        '-F', r'C,%a %{cid} %{setup_complete_ns} %{plid}\n'],
+                capture_output=True, text=True, check=True)
+            self.assertEqual(formatted.stdout, '0.000000000 S 00 4 %\nC 7 123 5\n')
+            self.assertEqual(formatted.stderr, '')
+            for args in (['-f', '%'], ['-F', 'Q,x'], ['-f', '%{unknown}'],
+                         ['-f', '%99999c'], ['-d', '-']):
+                self.assertNotEqual(subprocess.run(base+args,capture_output=True).returncode, 0)
+            merged = Path(tmp)/'events.bin'
+            dump = subprocess.run(base + ['--dump-binary', merged, '--no-text-output'],
+                                  capture_output=True, check=True)
+            self.assertFalse(dump.stdout)
+            # Compare raw payloads as well as the decoded view after replay.
+            blob = merged.read_bytes()
+            self.assertEqual(blob[:8], b'NVMDMP1\n')
+            offset = 8
+            payloads = []
+            while offset < len(blob):
+                kind, cpu, length = struct.unpack_from('<cII', blob, offset)
+                offset += 9
+                if kind == b'R':
+                    payloads.append((cpu, blob[offset+8:offset+length]))
+                offset += length
+            self.assertEqual(payloads, [(cpu, Path(path+str(cpu)).read_bytes()[20:20+size])
+                                        for cpu,size in [(0,44),(1,20)]])
+            replay = subprocess.run([PARSER, '-D', tmp, '-i', merged.name, '--format', 'csv'],
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(replay.stdout, result.stdout)
+            bad = subprocess.run([PARSER, '-i', '-'], input=merged.read_bytes()[:-1],
+                                 capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
             setup_file = Path(path+'0')
             original = setup_file.read_bytes()
             ordinary_write = bytearray(original)
@@ -57,6 +91,11 @@ class CaptureTest(unittest.TestCase):
             fixture = PARSER.parent/'tests/capture_fixture'
             collector = [fixture,instance,manifest]
             stream = subprocess.run(collector+['-', 'stream'],capture_output=True,check=True).stdout
+            merged_pipe = subprocess.run([PARSER,'-i','-','-O','-d','-'], input=stream,
+                                         capture_output=True,check=True)
+            from_pipe = subprocess.run([PARSER,'-i','-','--format','csv'],
+                                       input=merged_pipe.stdout,capture_output=True,check=True)
+            self.assertEqual(from_pipe.stdout.decode(), result.stdout)
             snapshot = tmp+'/snapshot'
             subprocess.run(collector+[snapshot,'snapshot'],capture_output=True,check=True)
             saved = subprocess.run([PARSER,'-i',snapshot,'--strict','--format','csv'],capture_output=True,check=True)
