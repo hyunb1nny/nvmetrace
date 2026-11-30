@@ -1,4 +1,7 @@
 """Synthetic little-endian tracefs pages, with completion on a different CPU."""
+import io
+import threading
+from transport import capture
 import json
 import struct
 import subprocess
@@ -38,6 +41,24 @@ class CaptureTest(unittest.TestCase):
             cmd=[PARSER,'-i',prefix,'--strict','--format','csv']
             result=subprocess.run(cmd,capture_output=True,text=True,check=True)
             self.assertIn('123,1,0,4,7,complete,3,1,4096,8,5,123,0,0',result.stdout)
+            instance = Path(tmp)/'instance'
+            for cpu in range(2):
+                directory = instance/f'per_cpu/cpu{cpu}'
+                directory.mkdir(parents=True)
+                (directory/'trace_pipe_raw').write_bytes(Path(path+str(cpu)).read_bytes())
+                (directory/'stats').write_text('overrun: 0\ncommit overrun: 0\ndropped events: 0\n')
+            stream = io.BytesIO()
+            stopped = threading.Event()
+            timer = threading.Timer(.15,stopped.set)
+            timer.start()
+            capture(instance,meta,prefix,stream,stopped,None,False)
+            timer.join()
+            self.assertEqual((instance/'tracing_on').read_text(),'0')
+            pipe_cmd=[PARSER,'-i','-','--strict','--format','csv']
+            piped=subprocess.run(pipe_cmd,input=stream.getvalue(),capture_output=True,check=True)
+            self.assertEqual(piped.stdout.decode(),result.stdout)
+            truncated=subprocess.run(pipe_cmd,input=stream.getvalue()[:-1],capture_output=True)
+            self.assertNotEqual(truncated.returncode,0)
             meta['loss']=1
             manifest.write_text(json.dumps(meta))
             self.assertEqual(subprocess.run(cmd,capture_output=True).returncode,2)
