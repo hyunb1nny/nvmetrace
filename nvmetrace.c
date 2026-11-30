@@ -17,7 +17,7 @@ static size_t nr_targets;
 
 static char instance[PATH_MAX];
 static size_t page_size;
-static bool record_names;
+static bool record_names, no_admin;
 
 static void cleanup(void)
 {
@@ -148,7 +148,7 @@ static char *controller_filter(void)
 	FILE *fp = open_memstream(&filter, &length);
 	if (!fp)
 		err(1, "filter");
-	fputs("qid > 0 && (", fp);
+	fputs(no_admin ? "qid > 0 && (" : "(", fp);
 	for (size_t i = 0; i < nr_targets; i++) {
 		size_t j = 0;
 		while (j < i && targets[j].ctrl != targets[i].ctrl)
@@ -292,6 +292,7 @@ static void usage(FILE *fp)
 	      "positional devices repeat\n"
 	      "  -r, --relay DIR             tracefs root or debugfs mount\n"
 	      "  -A, --set-mask HEX          NVMe bits: 1 setup, 2 complete, 3 both\n"
+	      "      --no-admin              Exclude controller admin queue (QID 0)\n"
 	      "      --task-names            Save tracefs task-name cache at capture "
 	      "start\n"
 	      "      --trace-version 1|2     Native metadata version (multi-device "
@@ -323,6 +324,7 @@ int main(int argc, char **argv)
 					     {"input-devs", 1, NULL, 'I'},
 					     {"relay", 1, NULL, 'r'},
 					     {"task-names", 0, NULL, 257},
+					     {"no-admin", 0, NULL, 258},
 					     {"trace-version", 1, NULL, 256},
 					     {"version", 0, NULL, 'V'},
 					     {"set-mask", 1, NULL, 'A'},
@@ -355,6 +357,9 @@ int main(int argc, char **argv)
 		switch (opt) {
 		case 'd':
 			add_device(optarg);
+			break;
+		case 258:
+			no_admin = true;
 			break;
 		case 257:
 			record_names = true;

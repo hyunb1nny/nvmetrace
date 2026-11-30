@@ -382,6 +382,9 @@ static void decode_record(struct event *e, const unsigned char *raw, size_t len)
 	cmd->nsid = scalar(raw, len, l->nsid);
 	cmd->opcode = scalar(raw, len, l->opcode);
 	cmd->plid = -1;
+	/* Admin opcodes use a separate command set. */
+	if (!e->qid)
+		return;
 	cmd->deallocate = cmd->opcode == 9 && (get_le(cdw + 4, 4) & 4);
 	if (cmd->opcode == 1 || cmd->opcode == 2) {
 		cmd->slba = get_le(cdw, 8);
@@ -540,8 +543,8 @@ static void report(struct event e)
 				      e.ctrl, e.qid, e.cid);
 		}
 	}
-	struct target *target = known ? target_for(e.ctrl, e.cmd.nsid) : NULL;
-	if (known && (nr_targets ? !target : e.cmd.nsid != namespace_id))
+	struct target *target = known && e.qid ? target_for(e.ctrl, e.cmd.nsid) : NULL;
+	if (known && e.qid && (nr_targets ? !target : e.cmd.nsid != namespace_id))
 		return;
 	if (e.setup)
 		setups++;
@@ -551,7 +554,7 @@ static void report(struct event e)
 	if (elapsed < window_start || elapsed >= window_end ||
 	    !(actions & (e.setup ? ACT_SETUP : ACT_COMPLETE)))
 		return;
-	if (filter_ops && (!known || e.cmd.opcode >= 256 || !op_filter[e.cmd.opcode] ||
+	if (filter_ops && (!e.qid || !known || e.cmd.opcode >= 256 || !op_filter[e.cmd.opcode] ||
 			   (e.cmd.opcode == 9 && !e.cmd.deallocate)))
 		return;
 	selected[e.setup]++;
@@ -560,7 +563,7 @@ static void report(struct event e)
 	uint64_t bytes = known ? (uint64_t)e.cmd.blocks * block_size : 0;
 	if (tasks && !quiet)
 		account_task(submitter, group_names ? task_name(submitter) : NULL,
-			     e.setup, known ? (int)e.cmd.opcode : -1, bytes);
+			     e.setup, known && e.qid ? (int)e.cmd.opcode : -1, bytes);
 	if (track && known && !e.setup) {
 		tracked++;
 		total_latency += latency;

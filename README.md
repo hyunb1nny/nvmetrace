@@ -10,6 +10,8 @@ Linux PCIe NVMe 컨트롤러의 generic namespace를 대상으로 한 연속 수
 
 ## 수집 및 분석
 
+기본 수집 범위는 선택한 컨트롤러에서 setup·complete tracepoint를 통과하는 Admin 큐(QID 0)와 I/O 큐다. Admin 명령은 컨트롤러 범위로 표시한다. I/O 큐만 기록하려면 수집기에 `--no-admin`을 붙인다. 이미 수집한 파일에서 Admin 큐만 보려면 `./nvmeparse -i run --qid 0`을 사용한다.
+
 기본 파일 수집은 Ctrl-C로 종료한다. 수집한 prefix를 분석기에 전달한다.
 
     sudo ./nvmetrace -d /dev/ng0n1 -o live

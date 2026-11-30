@@ -211,7 +211,7 @@ void print_format(FILE *out, const struct output_format *fmt,
 		}
 		if (field == DIRECTION) {
 			const char *direction = "";
-			if (r->present[OPCODE]) {
+			if (r->value[QID] && r->present[OPCODE]) {
 				switch (r->value[OPCODE]) {
 				case 0:
 					direction = "F";

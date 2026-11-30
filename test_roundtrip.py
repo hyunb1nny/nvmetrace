@@ -81,6 +81,20 @@ class CaptureTest(unittest.TestCase):
             all_writes = subprocess.run(cmd,capture_output=True,text=True,check=True)
             self.assertIn('4096,8,,123', all_writes.stdout)
             setup_file.write_bytes(original)
+            # Admin opcode 0x02 is Get Log Page, including for NSID zero.
+            admin = tmp+'/admin'
+            for cpu in range(2):
+                page = bytearray(Path(path+str(cpu)).read_bytes())
+                struct.pack_into('<I',page,28,0)  # QID
+                if cpu == 0:
+                    page[34] = 2
+                    struct.pack_into('<I',page,36,0)  # controller-wide NSID
+                Path(admin+'.nvmetrace.'+str(cpu)).write_bytes(page)
+            Path(admin+'.nvmetrace.meta').write_text(json.dumps(meta))
+            args = [PARSER,admin,'--qid','0','--strict','-q','-f',r'%a,%{nsid},%{opcode},%d,%{nlb},%{plid}\n']
+            rows = subprocess.run(args,capture_output=True,text=True,check=True).stdout
+            self.assertEqual(rows,'S,0,2,,,\nC,0,2,,,\n')
+            self.assertEqual(subprocess.run(args+['-a','read'],capture_output=True,check=True).stdout,b'')
             instance = Path(tmp)/'instance'
             for cpu in range(2):
                 directory = instance/f'per_cpu/cpu{cpu}'
