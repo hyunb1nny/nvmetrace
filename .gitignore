@@ -3,3 +3,8 @@ __pycache__/
 *.nvmetrace.*
 *.nvmcmdtrace.*
 *.nvtrace.*
+
+/nvmetrace
+/nvmeparse
+*.o
+/tests/capture_fixture

@@ -1,7 +1,4 @@
 """Synthetic little-endian tracefs pages, with completion on a different CPU."""
-import io
-import threading
-from transport import capture
 import json
 import struct
 import subprocess
@@ -56,17 +53,19 @@ class CaptureTest(unittest.TestCase):
                 directory.mkdir(parents=True)
                 (directory/'trace_pipe_raw').write_bytes(Path(path+str(cpu)).read_bytes())
                 (directory/'stats').write_text('overrun: 0\ncommit overrun: 0\ndropped events: 0\n')
-            stream = io.BytesIO()
-            stopped = threading.Event()
-            timer = threading.Timer(.15,stopped.set)
-            timer.start()
-            capture(instance,meta,prefix,stream,stopped,None,False)
-            timer.join()
+            (instance/'tracing_on').write_text('0')
+            fixture = PARSER.parent/'tests/capture_fixture'
+            collector = [fixture,instance,manifest]
+            stream = subprocess.run(collector+['-', 'stream'],capture_output=True,check=True).stdout
+            snapshot = tmp+'/snapshot'
+            subprocess.run(collector+[snapshot,'snapshot'],capture_output=True,check=True)
+            saved = subprocess.run([PARSER,'-i',snapshot,'--strict','--format','csv'],capture_output=True,check=True)
+            self.assertEqual(saved.stdout.decode(), result.stdout)
             self.assertEqual((instance/'tracing_on').read_text(),'0')
             pipe_cmd=[PARSER,'-i','-','--strict','--format','csv']
-            piped=subprocess.run(pipe_cmd,input=stream.getvalue(),capture_output=True,check=True)
+            piped=subprocess.run(pipe_cmd,input=stream,capture_output=True,check=True)
             self.assertEqual(piped.stdout.decode(),result.stdout)
-            truncated=subprocess.run(pipe_cmd,input=stream.getvalue()[:-1],capture_output=True)
+            truncated=subprocess.run(pipe_cmd,input=stream[:-1],capture_output=True)
             self.assertNotEqual(truncated.returncode,0)
             for legacy in ('nvmcmdtrace','nvtrace'):
                 for part in ('meta','0','1'):

@@ -1,11 +1,11 @@
 # nvmetrace
 
-Linux PCIe NVMe 단일 컨트롤러의 generic namespace를 대상으로 한 연속 수집기와 독립 분석기. Python 3.9+, C 컴파일러, mount된 tracefs와 NVMe tracepoint가 필요하다. 분석기는 little-endian Linux capture를 읽는다. 빌드한 디렉터리에서 실행한다.
+Linux PCIe NVMe 단일 컨트롤러의 generic namespace를 대상으로 한 연속 수집기와 독립 분석기. 두 실행 파일은 C로 작성했다. 빌드에는 Linux 헤더, C 컴파일러와 json-c 개발 패키지(Debian/Ubuntu의 `libjson-c-dev`)가 필요하다. 수집에는 마운트된 tracefs와 NVMe tracepoint가 필요하다. 분석기는 little-endian Linux capture를 읽는다. 빌드한 디렉터리에서 실행한다.
 
 ## 빌드 및 호환성 확인
 
     make
-    python3 test_roundtrip.py
+    make check  # 합성 데이터 회귀 테스트에만 Python 3 사용
     sudo ./nvmetrace -d /dev/ng0n1 --check
 
 ## 수집 및 분석
