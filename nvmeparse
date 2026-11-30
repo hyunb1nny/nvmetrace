@@ -1,172 +1,254 @@
 #!/usr/bin/env python3
-import argparse, csv, heapq, json, os, re, struct, sys
-from collections import Counter
+import argparse
+import csv
+import heapq
+import json
+import os
+import re
+import signal
+import struct
+import sys
+from collections import Counter, namedtuple
 from transport import frames
+
+Command = namedtuple("Command", "nsid opcode slba nlb plid")
+UNKNOWN_COMMAND = Command("", "", "", "", "")
+
+
+def decode_command(nsid, opcode, dwords):
+    if opcode not in (1, 2):
+        return Command(nsid, opcode, "", "", "")
+
+    slba, cdw12, cdw13, _, _ = struct.unpack("<Q4I", dwords)
+    blocks = (cdw12 & 0xFFFF) + 1
+    directive_type = (cdw12 >> 20) & 0xF
+    plid = cdw13 >> 16 if opcode == 1 and directive_type == 2 else ""
+    return Command(nsid, opcode, slba, blocks, plid)
+
 
 def layout(fmt):
     fields = {}
-    for name,offset,size in re.findall(r'field:[^;]*?\s(\w+)(?:\[[^\]]+\])?;\s*offset:(\d+);\s*size:(\d+)',fmt):
+    for name, offset, size in re.findall(
+        r"field:[^;]*?\s(\w+)(?:\[[^\]]+\])?;\s*offset:(\d+);\s*size:(\d+)", fmt
+    ):
         fields[name] = int(offset), int(size)
     return fields
 
+
 def field(data, fields, name):
-    pos,size = fields[name]
-    if pos+size > len(data): raise ValueError('truncated field '+name)
-    return data[pos:pos+size]
+    pos, size = fields[name]
+    if pos + size > len(data):
+        raise ValueError("truncated field " + name)
+    return data[pos : pos + size]
 
-def events(path,cpu,meta,formats,header):
-    size = meta['page']
-    info = meta['cpus'][str(cpu)]
-    if os.stat(path).st_size != info['bytes']: raise ValueError('file size mismatch '+path)
-    with open(path,'rb') as f:
+
+def events(path, cpu, meta, formats, header):
+    size = meta["page"]
+    info = meta["cpus"][str(cpu)]
+    if os.stat(path).st_size != info["bytes"]:
+        raise ValueError("file size mismatch " + path)
+    with open(path, "rb") as f:
         while page := f.read(size):
-            if len(page)!=size: raise ValueError('short page')
-            yield from decode(page,cpu,formats,header)
+            if len(page) != size:
+                raise ValueError("short page")
+            yield from decode(page, cpu, formats, header)
 
-def decode(page,cpu,formats,header):
+
+def decode(page, cpu, formats, header):
     size = len(page)
-    ts = int.from_bytes(field(page,header,'timestamp'),'little')
-    commit = int.from_bytes(field(page,header,'commit'),'little')
-    pos = header['data'][0]
-    end = pos+(commit & 0x7ffffff)
-    if end>size: raise ValueError('invalid page length')
+    ts = int.from_bytes(field(page, header, "timestamp"), "little")
+    commit = int.from_bytes(field(page, header, "commit"), "little")
+    pos = header["data"][0]
+    end = pos + (commit & 0x7FFFFFF)
+    if end > size:
+        raise ValueError("invalid page length")
     while pos < end:
-        word, = struct.unpack_from('<I',page,pos)
-        kind,delta = word & 31,word >> 5
+        (word,) = struct.unpack_from("<I", page, pos)
+        kind, delta = word & 31, word >> 5
         pos += 4
-        if kind==29 and not delta: break
-        if kind in (30,31):
-            high, = struct.unpack_from('<I',page,pos)
-            ext = (high<<27)+delta
-            ts = ts+ext if kind==30 else (ts & ~((1<<59)-1))|ext
+        if kind == 29 and not delta:
+            break
+        if kind in (30, 31):
+            (high,) = struct.unpack_from("<I", page, pos)
+            ext = (high << 27) + delta
+            ts = ts + ext if kind == 30 else (ts & ~((1 << 59) - 1)) | ext
             pos += 4
-            if pos>end: raise ValueError('invalid timestamp')
+            if pos > end:
+                raise ValueError("invalid timestamp")
             continue
         ts += delta
-        length = kind*4
-        if kind in (0,29):
-            length, = struct.unpack_from('<I',page,pos)
-            if length<4: raise ValueError('invalid record length')
+        length = kind * 4
+        if kind in (0, 29):
+            (length,) = struct.unpack_from("<I", page, pos)
+            if length < 4:
+                raise ValueError("invalid record length")
         stop = pos + length
-        if stop>end: raise ValueError('record exceeds commit')
-        if kind!=29:
-            data = page[pos+(4 if kind==0 else 0):stop]
-            ident, = struct.unpack_from('<H',data)
-            action,fields = formats[ident]
-            def num(name): return int.from_bytes(field(data,fields,name),'little')
-            key = tuple(num(k) for k in ('ctrl_id','qid','cid'))
-            if action=='setup':
-                slba,ctrl,cdw13,_,_ = struct.unpack('<Q4I',field(data,fields,'cdw10'))
-                op = num('opcode')
-                rw = op in (1,2)
-                cmd = (num('nsid'),op,slba if rw else '',(ctrl&65535)+1 if rw else '',
-                       cdw13>>16 if op==1 and (ctrl>>20)&15==2 else '')
-                yield ts,cpu,key,action,cmd,'',''
+        if stop > end:
+            raise ValueError("record exceeds commit")
+        if kind != 29:
+            data = page[pos + (4 if kind == 0 else 0) : stop]
+            (ident,) = struct.unpack_from("<H", data)
+            action, fields = formats[ident]
+
+            def num(name):
+                return int.from_bytes(field(data, fields, name), "little")
+
+            key = tuple(num(k) for k in ("ctrl_id", "qid", "cid"))
+            if action == "setup":
+                cmd = decode_command(
+                    num("nsid"), num("opcode"), field(data, fields, "cdw10")
+                )
+                yield ts, cpu, key, action, cmd, "", ""
             else:
-                yield ts,cpu,key,action,None,num('status'),num('retries')
+                yield ts, cpu, key, action, None, num("status"), num("retries")
         pos = stop
 
-def live(source,meta,formats,header):
-    progress = {int(cpu):0 for cpu in meta['cpus']}
-    sizes = dict.fromkeys(progress,0)
+
+def live(source, meta, formats, header):
+    progress = {int(cpu): 0 for cpu in meta["cpus"]}
+    sizes = dict.fromkeys(progress, 0)
     buffered = []
     serial = 0
     emitted = 0
-    for kind,cpu,data in source:
-        if kind == b'P':
-            if cpu not in progress or len(data)!=meta['page']:
-                raise ValueError('invalid CPU or raw page size')
+    for kind, cpu, data in source:
+        if kind == b"P":
+            if cpu not in progress or len(data) != meta["page"]:
+                raise ValueError("invalid CPU or raw page size")
             sizes[cpu] += len(data)
-            for row in decode(data,cpu,formats,header):
+            for row in decode(data, cpu, formats, header):
                 if row[0] < emitted:
-                    raise ValueError('late tracepoint crossed stream ordering boundary')
+                    raise ValueError("late tracepoint crossed stream ordering boundary")
                 serial += 1
-                heapq.heappush(buffered,(row[0],serial,row))
-                progress[cpu] = max(progress[cpu],row[0])
+                heapq.heappush(buffered, (row[0], serial, row))
+                progress[cpu] = max(progress[cpu], row[0])
             continue
-        if kind == b'E':
-            trailer=json.loads(data)
-            if sizes != {int(c):info['bytes'] for c,info in trailer['cpus'].items()}:
-                raise ValueError('incomplete per-CPU stream')
-            meta['loss']=trailer['loss']
+        if kind == b"E":
+            trailer = json.loads(data)
+            if sizes != {int(c): info["bytes"] for c, info in trailer["cpus"].items()}:
+                raise ValueError("incomplete per-CPU stream")
+            meta["loss"] = trailer["loss"]
             while buffered:
                 yield heapq.heappop(buffered)[2]
             return
-        if kind != b'W':
-            raise ValueError('unexpected capture frame')
-        boundary, = struct.unpack_from('<Q',data)
-        for (idle_cpu,) in struct.iter_unpack('<I',data[8:]):
-            progress[idle_cpu] = max(progress[idle_cpu],boundary)
-        watermark=min(progress.values())
-        while buffered and buffered[0][0]<watermark:
-            emitted,_,row=heapq.heappop(buffered)
+        if kind != b"W":
+            raise ValueError("unexpected capture frame")
+        (boundary,) = struct.unpack_from("<Q", data)
+        for (idle_cpu,) in struct.iter_unpack("<I", data[8:]):
+            progress[idle_cpu] = max(progress[idle_cpu], boundary)
+        watermark = min(progress.values())
+        while buffered and buffered[0][0] < watermark:
+            emitted, _, row = heapq.heappop(buffered)
             yield row
 
-def main():
-    p=argparse.ArgumentParser(description='Offline NVMe command timeline')
-    p.add_argument('-i',required=True)
-    p.add_argument('-o',type=argparse.FileType('x'))
-    p.add_argument('-s','--summary',action='store_true')
-    p.add_argument('--verify',action='store_true')
-    p.add_argument('--strict',action='store_true')
-    p.add_argument('--fdp',action='store_true',help='only placement-directed writes')
-    p.add_argument('--qid',type=int)
-    p.add_argument('--format',choices=['text','csv'],default='text')
-    a=p.parse_args()
-    prefix=a.i+'.nvmetrace.'
-    source = None
-    if a.i == '-':
-        import signal
-        signal.signal(signal.SIGINT,signal.SIG_IGN)
-        source = frames(sys.stdin.buffer)
-        kind,_,data = next(source)
-        if kind != b'H': raise ValueError('missing stream header')
-        m=json.loads(data)
-    else:
-        for suffix in ('.nvmetrace.', '.nvmcmdtrace.', '.nvtrace.'):
-            if os.path.exists(a.i+suffix+'meta'):
-                prefix=a.i+suffix
-                break
-        with open(prefix+'meta') as f: m=json.load(f)
-    if m['version']!=1 or m['endian']!='little': raise ValueError('unsupported capture ABI')
-    formats={int(re.search(r'^ID:\s*(\d+)',fmt,re.M)[1]):(act,layout(fmt)) for act,fmt in m['formats'].items()}
-    header=layout(m['header'])
-    if source is None:
-        streams=[events(prefix+c,int(c),m,formats,header) for c in m['cpus']]
-        rows=heapq.merge(*streams,key=lambda row:row[0])
-    else:
-        rows=live(source,m,formats,header)
-    pending={}
-    counts=Counter()
-    output=a.o or sys.stdout
-    writer=csv.writer(output,delimiter=',' if a.format=='csv' else '\t',lineterminator='\n')
-    show=not (a.summary or a.verify)
-    if show: writer.writerow('time_ns cpu ctrl qid cid action nsid opcode slba nlb plid setup_complete_ns status retries'.split())
-    first=None
-    for ts,cpu,key,action,cmd,status,retries in rows:
-        if first is None: first=ts
-        if a.qid is not None and key[1]!=a.qid: continue
-        latency=''
-        if action=='setup':
-            if key in pending:
-                counts['collision']+=1
-                pending[key]=None
-            else: pending[key]=(ts,cmd)
-        else:
-            pair=pending.pop(key,None)
-            if pair is None:
-                counts['unmatched_complete']+=1
-                cmd=('',)*5
-            else:
-                start,cmd=pair
-                latency=ts-start
-        if cmd[0] not in ('',m['nsid']) or (a.fdp and cmd[-1]==''): continue
-        counts[action]+=1
-        if show: writer.writerow((ts-first,cpu,*key,action,*cmd,latency,status,retries))
-    counts.update(loss=m['loss'],outstanding=len(pending))
-    print(' '.join(f'{k}={v}' for k,v in counts.items()),file=sys.stderr if show else output)
-    return 2 if a.strict and (not counts['setup'] or any(counts[k] for k in ('loss','collision','unmatched_complete','outstanding'))) else 0
 
-if __name__=='__main__':
-    try: sys.exit(main())
-    except (OSError,ValueError,KeyError,struct.error) as e: sys.exit(str(e))
+def open_capture(input_name):
+    prefix = input_name + ".nvmetrace."
+    source = None
+    if input_name == "-":
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        source = frames(sys.stdin.buffer)
+        kind, _, data = next(source)
+        if kind != b"H":
+            raise ValueError("missing stream header")
+        m = json.loads(data)
+    else:
+        for suffix in (".nvmetrace.", ".nvmcmdtrace.", ".nvtrace."):
+            if os.path.exists(input_name + suffix + "meta"):
+                prefix = input_name + suffix
+                break
+        with open(prefix + "meta") as f:
+            m = json.load(f)
+    if m["version"] != 1 or m["endian"] != "little":
+        raise ValueError("unsupported capture ABI")
+    formats = {
+        int(re.search(r"^ID:\s*(\d+)", fmt, re.M)[1]): (act, layout(fmt))
+        for act, fmt in m["formats"].items()
+    }
+    header = layout(m["header"])
+    if source is None:
+        streams = [events(prefix + c, int(c), m, formats, header) for c in m["cpus"]]
+        rows = heapq.merge(*streams, key=lambda row: row[0])
+    else:
+        rows = live(source, m, formats, header)
+    return m, rows
+
+
+def main():
+    p = argparse.ArgumentParser(description="Offline NVMe command timeline")
+    p.add_argument("-i", required=True)
+    p.add_argument("-o", type=argparse.FileType("x"))
+    p.add_argument("-s", "--summary", action="store_true")
+    p.add_argument("--verify", action="store_true")
+    p.add_argument("--strict", action="store_true")
+    p.add_argument(
+        "--fdp",
+        action="store_true",
+        help="show only placement-directed writes and their matched completions (PLID is decoded by default)",
+    )
+    p.add_argument("--qid", type=int)
+    p.add_argument("--format", choices=["text", "csv"], default="text")
+    a = p.parse_args()
+    meta, rows = open_capture(a.i)
+    pending = {}
+    counts = Counter()
+    output = a.o or sys.stdout
+    writer = csv.writer(
+        output, delimiter="," if a.format == "csv" else "\t", lineterminator="\n"
+    )
+    show = not (a.summary or a.verify)
+    if show:
+        writer.writerow(
+            "time_ns cpu ctrl qid cid action nsid opcode slba nlb plid setup_complete_ns status retries".split()
+        )
+    first = None
+    for ts, cpu, key, action, cmd, status, retries in rows:
+        if first is None:
+            first = ts
+        if a.qid is not None and key[1] != a.qid:
+            continue
+        latency = ""
+        if action == "setup":
+            if key in pending:
+                counts["collision"] += 1
+                pending[key] = None
+            else:
+                pending[key] = (ts, cmd)
+        else:
+            pair = pending.pop(key, None)
+            if pair is None:
+                counts["unmatched_complete"] += 1
+                cmd = UNKNOWN_COMMAND
+            else:
+                start, cmd = pair
+                latency = ts - start
+        if cmd.nsid not in ("", meta["nsid"]) or (a.fdp and cmd.plid == ""):
+            continue
+        counts[action] += 1
+        if show:
+            writer.writerow(
+                (ts - first, cpu, *key, action, *cmd, latency, status, retries)
+            )
+    counts.update(loss=meta["loss"], outstanding=len(pending))
+    print(
+        " ".join(f"{k}={v}" for k, v in counts.items()),
+        file=sys.stderr if show else output,
+    )
+    return (
+        2
+        if a.strict
+        and (
+            not counts["setup"]
+            or any(
+                counts[k]
+                for k in ("loss", "collision", "unmatched_complete", "outstanding")
+            )
+        )
+        else 0
+    )
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, struct.error) as e:
+        sys.exit(str(e))

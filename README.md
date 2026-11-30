@@ -9,7 +9,9 @@ Linux PCIe NVMe 단일 컨트롤러의 generic namespace를 대상으로 한 연
     sudo ./nvmetrace -d /dev/ng0n1 -w 10 -o - | ./nvmeparse -i -
     sudo ./nvmetrace -d /dev/ng0n1 -w 10 -b 4 -n 4096 --snapshot --strict -o run
     ./nvmeparse -i run --verify --strict
-    ./nvmeparse -i run --fdp --format csv -o placement.csv
+    ./nvmeparse -i run --format csv -o commands.csv
+
+기본 출력에서 배치 지시가 있는 Write와 매칭된 completion의 PLID를 자동으로 표시한다. 다른 명령을 숨기려면 분석 시 `--fdp`를 지정한다.
 
 기본은 CPU별 파일 연속 기록이며 -w 생략 시 Ctrl-C 또는 SIGTERM까지 수집한다. -b 기본 512 KiB, -n 기본 4개로 CPU당 요청량은 2 MiB다. 커널의 sub-buffer 크기 조절이 불가능하면 커널 기본 페이지 크기에 맞춰 -b를 지정한다. 파이프는 자체 바이너리 포맷으로 페이지를 전달하고 분석기가 CPU별 시간순서를 병합한다. 소비자가 느리면 ring overrun이 발생할 수 있다. 파이프 양 끝의 실패 상태를 확인하려면 Bash에서 set -o pipefail을 사용한다.
 
