@@ -16,10 +16,15 @@ tests/capture_fixture: tests/capture_fixture.o capture.o common.o
 nvmetrace.o tests/capture_fixture.o capture.o: capture.h
 nvmetrace.o nvmeparse.o common.o capture.o tests/capture_fixture.o: common.h
 
-check: all tests/capture_fixture
+tests/trace_cli: nvmetrace.o capture.o net.o common.o tests/trace_cli_stubs.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS) -Wl,--wrap=realpath,--wrap=contents,--wrap=ioctl,--wrap=mkdtemp
+
+tests/trace_cli_stubs.o: common.h
+
+check: all tests/capture_fixture tests/trace_cli
 	python3 test_roundtrip.py
 
 clean:
-	$(RM) nvmetrace nvmeparse *.o tests/*.o tests/capture_fixture
+	$(RM) nvmetrace nvmeparse *.o tests/*.o tests/capture_fixture tests/trace_cli
 
 .PHONY: all check clean

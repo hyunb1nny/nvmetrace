@@ -345,7 +345,7 @@ int main(int argc, char **argv)
 					     {"help", 0, NULL, 'h'},
 					     {0}};
 	const char *prefix = "trace", *directory = NULL;
-	char path[PATH_MAX];
+	char output_prefix[PATH_MAX];
 	bool listen_mode = false, copy = false, explicit_output = false;
 	const char *host = NULL, *port = "8462";
 	bool snapshot = false, check = false, strict = false;
@@ -448,8 +448,8 @@ int main(int argc, char **argv)
 	while (optind < argc)
 		add_device(argv[optind++]);
 	if (directory && *prefix != '/' && strcmp(prefix, "-")) {
-		pathf(path, "%s/%s", directory, prefix);
-		prefix = path;
+		pathf(output_prefix, "%s/%s", directory, prefix);
+		prefix = output_prefix;
 	}
 	if (listen_mode) {
 		if (nr_targets || check || snapshot)
@@ -469,9 +469,10 @@ int main(int argc, char **argv)
 		usage(stderr);
 		return 1;
 	}
-	pathf(path, "%s/tracing/instances", root);
+	char instances_path[PATH_MAX];
+	pathf(instances_path, "%s/tracing/instances", root);
 	char trace_root[PATH_MAX];
-	if (!access(path, F_OK)) {
+	if (!access(instances_path, F_OK)) {
 		pathf(trace_root, "%s/tracing", root);
 		root = trace_root;
 	}

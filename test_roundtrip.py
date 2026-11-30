@@ -104,6 +104,29 @@ class CaptureTest(unittest.TestCase):
             (instance/'tracing_on').write_text('0')
             fixture = PARSER.parent/'tests/capture_fixture'
             collector = [fixture,instance,manifest]
+            # Exercise -D through the real CLI, including its later debugfs probe.
+            root = Path(tmp)/'debugfs'/'tracing'
+            (root/'instances').mkdir(parents=True)
+            (root/'events').mkdir()
+            (root/'events/header_page').write_text(meta['header'])
+            cli_instance = root/'instances/nvmetrace-XXXXXX'
+            cli_instance.symlink_to(instance, target_is_directory=True)
+            (instance/'buffer_subbuf_size_kb').write_text('4')
+            (instance/'buffer_size_kb').touch()
+            (instance/'trace_clock').touch()
+            for action,event in [('setup','nvme_setup_cmd'),('complete','nvme_complete_rq')]:
+                entry = instance/'events/nvme'/event
+                entry.mkdir(parents=True)
+                (entry/'format').write_text(meta['formats'][action])
+                (entry/'filter').touch()
+                (entry/'enable').touch()
+            (Path(tmp)/'traces'/'nested').mkdir(parents=True)
+            subprocess.run([PARSER.parent/'tests/trace_cli','-d','/dev/null','-r','debugfs',
+                            '-D','traces','-o','nested/run','-w','1','-b','4','--snapshot'],
+                           cwd=tmp,capture_output=True,check=True)
+            relative = subprocess.run([PARSER,'-D','traces','-i','nested/run','--strict',
+                                       '--format','csv'],cwd=tmp,capture_output=True,check=True)
+            self.assertEqual(relative.stdout.decode(),result.stdout)
             stream = subprocess.run(collector+['-', 'stream'],capture_output=True,check=True).stdout
             merged_pipe = subprocess.run([PARSER,'-i','-','-O','-d','-'], input=stream,
                                          capture_output=True,check=True)

@@ -8,3 +8,4 @@ __pycache__/
 /nvmeparse
 *.o
 /tests/capture_fixture
+/tests/trace_cli
