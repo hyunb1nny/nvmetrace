@@ -2,6 +2,22 @@
 
 Linux PCIe NVMe 컨트롤러의 generic namespace를 대상으로 한 연속 수집기와 독립 분석기. 두 실행 파일은 C로 작성했다. 빌드에는 Linux 헤더, C 컴파일러와 json-c 개발 패키지(Debian/Ubuntu의 `libjson-c-dev`)가 필요하다. 수집에는 마운트된 tracefs와 NVMe tracepoint가 필요하다. 분석기는 little-endian Linux capture를 읽는다. 빌드한 디렉터리에서 실행한다.
 
+## 추적 방식 비교
+
+`nvmetrace`는 tracefs의 NVMe 드라이버 이벤트를 사용한다. tracefs에서 같은 이벤트를 직접 켜도 같은 시점을 관측할 수 있다. 아래 표는 이벤트 선택부터 수집 후 분석까지의 차이를 보여준다.
+
+| 비교 항목 | ftrace / tracefs 직접 사용 | blktrace / blkparse | nvmetrace / nvmeparse |
+|---|---|---|---|
+| 관측 계층 | 사용자가 NVMe, block, io_uring, 스케줄러 등의 이벤트를 선택 | 블록 계층에서 bio와 request의 queue, merge, issue, complete 등을 추적 | NVMe 드라이버의 `nvme_setup_cmd`와 `nvme_complete_rq`를 추적 |
+| 수집 경로 | CPU별 링 버퍼에서 `trace`·`trace_pipe`로 텍스트를 읽거나 `trace_pipe_raw`로 바이너리 페이지를 읽음 | 커널이 CPU별 relay 버퍼에 블록 이벤트를 기록하고 `blktrace`가 파일 또는 파이프로 전달 | 전용 tracefs 인스턴스에서 CPU별 raw 페이지를 저장하거나 스트리밍. `--snapshot`은 수집 종료 후 버퍼를 읽음 |
+| Passthrough와 FDP | NVMe setup 이벤트의 raw CDW10~15를 읽어 분석 코드에서 FDP 필드를 해석 | passthrough가 거치는 블록 이벤트를 관측. 일반 블록 레코드만으로 PLID를 일관되게 확인하기 어려움 | `io_uring_cmd`로 제출한 명령을 드라이버에서 관측하고 배치 지시가 있는 Write와 매칭된 completion에 PLID를 표시 |
+| Admin 명령 | NVMe 이벤트에 `qid == 0` 필터를 적용해 Admin 큐 선택 | 블록 장치 단위로 수집하므로 컨트롤러 Admin 큐 전체를 관측하기 어려움 | 기본 수집에 QID 0 포함. 수집 시 `--no-admin`으로 제외하거나 분석 시 `--qid 0`으로 선택 |
+| 지연 분석 | 선택한 이벤트의 타임스탬프와 식별자로 분석 구간을 정의 | 블록 요청이 큐에서 기다린 시간과 issue→complete 구간을 분석. 병합·분할 시 요청 관계를 고려 | 컨트롤러·QID·CID로 매칭해 호스트 드라이버의 setup→complete를 ns로 출력. 실제 doorbell→CQE 측정에는 별도 계측이 필요 |
+
+Gen6 환경에서 세 방식의 오버헤드 순위는 아직 실측하지 않았다. 비교할 때는 같은 fio 워크로드에서 기록한 이벤트 종류·개수와 유실 여부를 확인한 뒤 IOPS와 fio P99를 대조한다.
+
+[Linux ftrace 문서](https://docs.kernel.org/trace/ftrace.html) · [Linux v6.12 blktrace 구현](https://github.com/torvalds/linux/blob/v6.12/kernel/trace/blktrace.c) · [Linux v6.12 NVMe 이벤트 정의](https://github.com/torvalds/linux/blob/v6.12/drivers/nvme/host/trace.h)
+
 ## 빌드 및 호환성 확인
 
     make
